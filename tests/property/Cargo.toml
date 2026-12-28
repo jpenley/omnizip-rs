@@ -20,5 +20,5 @@ name = "proptest_round_trip"
 path = "proptest_round_trip.rs"
 
 [dev-dependencies]
-omnizip = { path = "../../omnizip", version = "0.21.149" }
+omnizip = { path = "../../omnizip", version = "0.21.150" }
 proptest = "1"
