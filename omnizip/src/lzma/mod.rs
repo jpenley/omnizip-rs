@@ -67,16 +67,18 @@ pub use encoder::alone::{
     lzma_alone_compress_with_options, LzmaOptions, ResetMode, LC_LP_SUM_MAX, MAX_DICT_SIZE, MAX_LC,
     MAX_LP, MAX_PB, MIN_DICT_SIZE,
 };
-pub use encoder::lzma2::encode_lzma2_stream_with_options;
-pub use encoder::xz::xz_compress_with_options;
+pub use encoder::lzma2::{encode_lzma2_stream_with_options, encode_lzma2_stream_with_prefix};
+pub use encoder::xz::{xz_compress_with_options, xz_compress_with_options_and_prefix};
 pub use encoder::{lzip_compress, lzma_alone_compress, xz_compress, Lzma1Encoder, MatchFinder};
 pub use lzip::{decode_dict_size, encode_dict_size, lzip_decompress};
-pub use lzma2::{decode_lzma2_stream, decode_lzma2_stream_with_dict};
+pub use lzma2::{
+    decode_lzma2_stream, decode_lzma2_stream_with_dict, decode_lzma2_stream_with_prefix,
+};
 pub use r#match::Match;
 pub use range_coder::{RangeDecoder, RangeEncoder};
 pub use state::{LzmaState, LIT_STATES, MATCH_STATES, NUM_STATES, REP_STATES, SHORT_REP_STATES};
 pub use streaming::{LzmaStreamingDecoder, LzmaStreamingEncoder};
-pub use xz_container::xz_decompress;
+pub use xz_container::{xz_decompress, xz_decompress_with_prefix};
 
 /// LZMA compression level 0–9, matching `xz` presets.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]

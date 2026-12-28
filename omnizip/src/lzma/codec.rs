@@ -6,8 +6,8 @@
 use crate::codecs::{Codec, CodecId, CompressionLevel, OmnizipError};
 
 use crate::lzma::encoder::alone::{LzmaOptions, ResetMode};
-use crate::lzma::encoder::xz_compress_with_options;
-use crate::lzma::xz_container::xz_decompress;
+use crate::lzma::encoder::xz::{xz_compress_with_options, xz_compress_with_options_and_prefix};
+use crate::lzma::xz_container::{xz_decompress, xz_decompress_with_prefix};
 use crate::lzma::LzmaError;
 
 /// Codec entry for the LZMA family (XZ container with LZMA2 inside).
@@ -26,6 +26,93 @@ impl LzmaCodec {
     #[must_use]
     pub const fn uses_optimal_parser(level: u8) -> bool {
         level >= OPTIMAL_PARSER_LEVEL_THRESHOLD
+    }
+
+    /// The [`LzmaOptions`] for compression `level` (0-9) — the single
+    /// level-to-options mapping behind [`Codec::compress`] and the
+    /// warm-start [`Self::compress_with_prefix`].
+    #[must_use]
+    pub fn options_for_level(level: CompressionLevel) -> LzmaOptions {
+        let lv = level.as_u8();
+        let use_optimal = lv >= OPTIMAL_PARSER_LEVEL_THRESHOLD;
+        let (max_chain_length, nice_match) = match_finder_tuning(lv);
+        let dict_size: u32 = [
+            1 << 18,
+            1 << 20,
+            1 << 21,
+            1 << 22,
+            1 << 22,
+            1 << 23,
+            1 << 23,
+            1 << 24,
+            1 << 25,
+            1 << 26,
+        ][usize::from(lv.min(9))];
+        LzmaOptions {
+            use_optimal_parser: use_optimal,
+            max_chain_length,
+            nice_match,
+            dict_size,
+            use_bt4: false,
+            ..Default::default()
+        }
+    }
+
+    /// Compress `plaintext` at `level` into an XZ container whose
+    /// blocks are warm-started from the preset dictionary `prefix`
+    /// (LZMA2 `preset_dict` semantics).
+    ///
+    /// The output is a pure function of `(level, prefix, plaintext)`
+    /// and deterministic (independent of thread count; blocks are
+    /// encoded independently with the same prefix). Only the last
+    /// `dict_size(level)` bytes of `prefix` are used; memory and work
+    /// grow linearly with the kept prefix tail plus the input. Decode
+    /// with [`Self::decompress_with_prefix`] and the **same** prefix:
+    /// the `.xz` container has no field to signal a preset dictionary,
+    /// so a regular `xz -d` cannot decode a stream whose matches reach
+    /// into the prefix.
+    ///
+    /// # Errors
+    ///
+    /// Maps LZMA encode errors to [`OmnizipError::EncodeFailed`].
+    pub fn compress_with_prefix(
+        &self,
+        plaintext: &[u8],
+        level: CompressionLevel,
+        prefix: &[u8],
+    ) -> Result<Vec<u8>, OmnizipError> {
+        let opts = Self::options_for_level(level);
+        xz_compress_with_options_and_prefix(plaintext, &opts, prefix).map_err(map_encode_error)
+    }
+
+    /// Decode an XZ container produced by [`Self::compress_with_prefix`]
+    /// using the same preset dictionary `prefix`, and check the
+    /// expected length.
+    ///
+    /// # Errors
+    ///
+    /// Maps LZMA decode errors to [`OmnizipError::DecodeFailed`] and
+    /// returns [`OmnizipError::LengthMismatch`] when the decoded size
+    /// differs from `expected_len`.
+    pub fn decompress_with_prefix(
+        &self,
+        compressed: &[u8],
+        expected_len: u32,
+        prefix: &[u8],
+    ) -> Result<Vec<u8>, OmnizipError> {
+        let decoded = xz_decompress_with_prefix(compressed, prefix).map_err(map_decode_error)?;
+        let expected = usize::try_from(expected_len).map_err(|_| OmnizipError::Corrupt {
+            codec: CodecId::LZMA,
+            reason: format!("expected_len {expected_len} exceeds usize"),
+        })?;
+        if decoded.len() != expected {
+            return Err(OmnizipError::LengthMismatch {
+                codec: CodecId::LZMA,
+                expected: expected_len,
+                actual: decoded.len(),
+            });
+        }
+        Ok(decoded)
     }
 }
 
@@ -93,29 +180,7 @@ impl Codec for LzmaCodec {
     }
 
     fn compress(&self, plaintext: &[u8], level: CompressionLevel) -> Result<Vec<u8>, OmnizipError> {
-        let lv = level.as_u8();
-        let use_optimal = lv >= OPTIMAL_PARSER_LEVEL_THRESHOLD;
-        let (max_chain_length, nice_match) = match_finder_tuning(lv);
-        let dict_size: u32 = [
-            1 << 18,
-            1 << 20,
-            1 << 21,
-            1 << 22,
-            1 << 22,
-            1 << 23,
-            1 << 23,
-            1 << 24,
-            1 << 25,
-            1 << 26,
-        ][usize::from(lv.min(9))];
-        let opts = LzmaOptions {
-            use_optimal_parser: use_optimal,
-            max_chain_length,
-            nice_match,
-            dict_size,
-            use_bt4: false,
-            ..Default::default()
-        };
+        let opts = Self::options_for_level(level);
         xz_compress_with_options(plaintext, &opts).map_err(map_encode_error)
     }
 
@@ -151,7 +216,9 @@ impl Codec for LzmaCodec {
             max_level: 9,
             streaming: false,
             parallel_batch: true,
-            has_static_dictionary: false,
+            // Preset-dictionary (warm-start) compression via
+            // `compress_with_prefix` / `decompress_with_prefix`.
+            has_static_dictionary: true,
             content_type_aware: false,
             approx_throughput_mbps: 10,
         }

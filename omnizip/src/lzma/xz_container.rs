@@ -25,7 +25,7 @@
 #![forbid(unsafe_code)]
 
 use crate::lzma::crc32::crc32;
-use crate::lzma::lzma2::{decode_lzma2_stream_with_dict, lzma2_dict_size_from_prop};
+use crate::lzma::lzma2::{decode_lzma2_stream_with_prefix, lzma2_dict_size_from_prop};
 use crate::lzma::LzmaError;
 
 /// XZ magic bytes: `\xFD 7 z X Z \x00` (6 bytes).
@@ -50,6 +50,24 @@ pub const STREAM_FOOTER_SIZE: usize = 12;
 ///
 /// Returns [`LzmaError::Corrupt`] on any structural problem.
 pub fn xz_decompress(input: &[u8]) -> Result<Vec<u8>, LzmaError> {
+    xz_decompress_with_prefix(input, &[])
+}
+
+/// Decode an XZ stream whose blocks were warm-started from the preset
+/// dictionary `prefix` (the counterpart of
+/// [`crate::lzma::xz_compress_with_options_and_prefix`]).
+///
+/// Every block's LZMA2 decoder starts with the last
+/// `min(prefix.len(), dict_size)` prefix bytes as its dictionary
+/// history; an empty `prefix` is identical to [`xz_decompress`]. The
+/// `.xz` container carries no marker for a preset dictionary, so the
+/// caller must supply the exact prefix the encoder used.
+///
+/// # Errors
+///
+/// Returns [`LzmaError::Corrupt`] on any container or LZMA2 corruption.
+#[allow(clippy::similar_names)]
+pub fn xz_decompress_with_prefix(input: &[u8], prefix: &[u8]) -> Result<Vec<u8>, LzmaError> {
     if input.len() < STREAM_HEADER_SIZE + STREAM_FOOTER_SIZE {
         return Err(LzmaError::Corrupt {
             reason: format!(
@@ -62,7 +80,7 @@ pub fn xz_decompress(input: &[u8]) -> Result<Vec<u8>, LzmaError> {
     let mut output = Vec::new();
     let mut pos = 0usize;
     loop {
-        let (out, consumed) = decode_stream(&input[pos..])?;
+        let (out, consumed) = decode_stream(&input[pos..], prefix)?;
         output.extend_from_slice(&out);
         pos += consumed;
         if pos == input.len() {
@@ -89,7 +107,7 @@ pub fn xz_decompress(input: &[u8]) -> Result<Vec<u8>, LzmaError> {
 
 /// Decode ONE stream (header + blocks + index + footer); returns the
 /// concatenated block payload and the bytes consumed.
-fn decode_stream(input: &[u8]) -> Result<(Vec<u8>, usize), LzmaError> {
+fn decode_stream(input: &[u8], prefix: &[u8]) -> Result<(Vec<u8>, usize), LzmaError> {
     let (stream_flags, after_header) = parse_stream_header(input)?;
     let check_type = stream_flags & 0x0F;
     if !matches!(check_type, 0 | 1 | 4 | 0x0A) {
@@ -115,7 +133,7 @@ fn decode_stream(input: &[u8]) -> Result<(Vec<u8>, usize), LzmaError> {
             break;
         }
         let (block_output, unpadded, uncompressed, after_block) =
-            decode_block(&input[cursor..], check_type, check_size)?;
+            decode_block(&input[cursor..], check_type, check_size, prefix)?;
 
         output.extend_from_slice(&block_output);
         records.push((unpadded, uncompressed));
@@ -285,6 +303,7 @@ fn decode_block(
     input: &[u8],
     check_type: u8,
     check_size: usize,
+    prefix: &[u8],
 ) -> Result<(Vec<u8>, u64, u64, usize), LzmaError> {
     if input.is_empty() {
         return Err(LzmaError::Corrupt {
@@ -440,7 +459,7 @@ fn decode_block(
 
     let remaining = &input[header_size..];
     let dict_size = lzma2_dict_size.unwrap_or(1 << 24);
-    let (decoded, lzma2_consumed) = decode_lzma2_stream_with_dict(remaining, dict_size)?;
+    let (decoded, lzma2_consumed) = decode_lzma2_stream_with_prefix(remaining, dict_size, prefix)?;
 
     // Filters unpack in the REVERSE order of the chain: the encoder
     // applies delta/BCJ before LZMA2, so decode applies LZMA2, then

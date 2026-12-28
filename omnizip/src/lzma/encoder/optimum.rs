@@ -844,14 +844,26 @@ fn mf_find(_enc: &Lzma1Encoder, st: &mut OptimumState, input: &[u8], bt: &mut Bt
 /// Port of `mf_skip`: run `amount` positions through the finder
 /// without searching.
 fn mf_skip(st: &mut OptimumState, input: &[u8], bt: &mut Bt4MatchFinder<'_>, amount: u32) {
-    for i in 0..amount {
-        let p = st.read_pos;
-        // `skip_stride` > 1 thins the match-finder insertions inside a
-        // skipped (greedily taken) match; `i == 0` is always inserted.
-        if p + 4 <= input.len() && (st.skip_stride == 1 || i % st.skip_stride == 0) {
+    let stride = st.skip_stride;
+    if stride == 1 {
+        let amount = amount as usize;
+        // `bt.skip(p)` is meaningful while `p + 4 <= input.len()`.
+        let limit_excl = if input.len() >= 4 { input.len() - 3 } else { 0 };
+        let end = (st.read_pos + amount).min(limit_excl);
+        for p in st.read_pos..end {
             bt.skip(p);
         }
-        st.read_pos += 1;
+        st.read_pos += amount;
+    } else {
+        for i in 0..amount {
+            let p = st.read_pos;
+            // `skip_stride` > 1 thins the match-finder insertions inside a
+            // skipped (greedily taken) match; `i == 0` is always inserted.
+            if p + 4 <= input.len() && i % stride == 0 {
+                bt.skip(p);
+            }
+            st.read_pos += 1;
+        }
     }
     st.read_ahead += amount;
 }
@@ -1097,18 +1109,34 @@ impl Lzma1Encoder {
     /// Port of `encode_init` — the very first byte of the stream must
     /// be encoded as a literal (a rep/shortrep at position 0 would be
     /// an invalid distance).
+    ///
+    /// `input` is the combined `prefix_tail ++ data` buffer when the
+    /// stream is warm-started from a preset dictionary: `start` is the
+    /// prefix-tail length, positions `0..start` are inserted into `bt`
+    /// (store-only priming, like liblzma's `mf->skip(write_pos)`), and
+    /// no init literal is emitted — the first new symbol is parsed
+    /// normally and may reference the prefix (`coder->is_initialized =
+    /// true` in the reference encoder). With `start == 0` the behavior
+    /// is the plain cold start.
     pub(crate) fn optimum_init(
         &mut self,
         st: &mut OptimumState,
         input: &[u8],
         bt: &mut Bt4MatchFinder<'_>,
+        start: usize,
     ) {
-        if input.is_empty() {
+        if input.is_empty() || start >= input.len() {
             return;
         }
-        mf_skip(st, input, bt, 1);
-        st.read_ahead = 0;
-        self.encode_literal_byte(input[0], 0, 0, 0);
+        if start == 0 {
+            mf_skip(st, input, bt, 1);
+            st.read_ahead = 0;
+            self.encode_literal_byte(input[0], 0, 0, 0);
+        } else {
+            let start_u32 = u32::try_from(start).unwrap_or(u32::MAX);
+            mf_skip(st, input, bt, start_u32);
+            st.read_ahead = 0;
+        }
     }
 
     /// Port of `encode_symbol` — emit one parsed symbol at absolute

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Warm-start (preset dictionary) LZMA / LZMA2 / XZ compression ([#902](https://github.com/omnizip/omnizip-rs/issues/902)): `encode_lzma2_stream_with_prefix` / `decode_lzma2_stream_with_prefix`, `xz_compress_with_options_and_prefix` / `xz_decompress_with_prefix`, and the level API `LzmaCodec::compress_with_prefix` / `decompress_with_prefix` (`capabilities().has_static_dictionary` is now `true`). Match-finder API: `HashChainMatchFinder::new_seeded` / `Bt4MatchFinder::new_seeded` build primed finders from a prefix without re-hashing. The semantics follow liblzma's `preset_dict`: only the last `dict_size` prefix bytes are used, positions count from the start of that tail, and the first chunk is a reset-level-2 chunk (no dictionary reset). `.xz` has no marker for a preset dictionary, so warmed streams decode with the same prefix through `xz_decompress_with_prefix`; cold streams stay standard `xz -d`-compatible. Verified against liblzma 5.8.4 raw LZMA2 both directions; see `docs/lzma-warm-start.md`.
+
+### Changed
+
+- LZMA max-ratio encoder throughput (output byte-identical): the BT4 match finder sizes its cyclic window to the buffer instead of the dictionary (a level-9 4 MiB input no longer allocates and zeroes 512 MiB of tree slots; the 4-byte fixed cost drops 64 ms → 8 ms), and the tree-walk / optimal-parser hot loops hoist their locals and drop the per-node `Option` and stride checks. On a 6.36 MiB source corpus level 9 measured 3.76 s → 3.11 s and the LimniFS max-ratio option set 3.85 s → 2.94 s (best-of-3, shared host); the remaining bound (memory-latency-bound BT4 tree walk, no unsafe/prefetch, output-preserving constraint) is documented in `docs/lzma-warm-start.md`.
+
 ### Other
 
 - Move the RustCrypto stack to the 0.11 line and thiserror to 2 by @[object]

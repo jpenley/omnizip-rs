@@ -80,12 +80,60 @@ pub fn decode_lzma2_stream(input: &[u8]) -> Result<(Vec<u8>, usize), LzmaError> 
 /// Returns [`LzmaError::Corrupt`] on truncation, invalid control
 /// bytes, an out-of-window match distance, or any underlying LZMA1
 /// decode error.
-#[allow(clippy::similar_names)]
 pub fn decode_lzma2_stream_with_dict(
     input: &[u8],
     dict_size: u32,
 ) -> Result<(Vec<u8>, usize), LzmaError> {
-    let mut output = Vec::new();
+    let (output, consumed, _seed_len) = decode_lzma2_stream_seeded(input, dict_size, &[])?;
+    Ok((output, consumed))
+}
+
+/// Decode a raw LZMA2 stream that was warm-started from the preset
+/// dictionary `prefix` (liblzma's `lzma_options_lzma.preset_dict`
+/// semantics).
+///
+/// Only the last `dict_size` bytes of `prefix` take part in the decode
+/// (the tail rule of the reference implementation), and stream
+/// positions — which select the `pb` position state and the `lp`
+/// literal context — count from the start of that kept prefix tail, so
+/// a decoder must know the same prefix the encoder used. Returns the
+/// newly decoded bytes (the prefix is history, not output) and the
+/// number of input bytes consumed.
+///
+/// Unlike [`decode_lzma2_stream_with_dict`], the first chunk may be a
+/// reset-level-2 chunk (new properties, dictionary — the preset prefix
+/// — kept) or an uncompressed `0x02` chunk; a reset-level-3 chunk or
+/// an uncompressed `0x01` chunk discards the preset dictionary exactly
+/// as the reference does.
+///
+/// # Errors
+///
+/// Returns [`LzmaError::Corrupt`] on truncation, invalid control
+/// bytes, an out-of-window match distance, or any underlying LZMA1
+/// decode error.
+#[allow(clippy::similar_names)]
+pub fn decode_lzma2_stream_with_prefix(
+    input: &[u8],
+    dict_size: u32,
+    prefix: &[u8],
+) -> Result<(Vec<u8>, usize), LzmaError> {
+    let (output, consumed, seed_len) = decode_lzma2_stream_seeded(input, dict_size, prefix)?;
+    Ok((output[seed_len..].to_vec(), consumed))
+}
+
+/// Shared decoder body: `output` starts seeded with the kept preset
+/// dictionary tail; `seed_len` tracks how many leading bytes of
+/// `output` are dict history rather than decoded data.
+#[allow(clippy::similar_names, clippy::too_many_lines)]
+fn decode_lzma2_stream_seeded(
+    input: &[u8],
+    dict_size: u32,
+    prefix: &[u8],
+) -> Result<(Vec<u8>, usize, usize), LzmaError> {
+    let keep = prefix.len().min(dict_size as usize);
+    let mut output = prefix[prefix.len() - keep..].to_vec();
+    let mut seed_len = keep;
+    let seeded = keep > 0;
     let mut cursor = 0usize;
     let mut decoder: Option<Lzma1Decoder> = None;
     let mut lc: u32 = 3;
@@ -120,17 +168,33 @@ pub fn decode_lzma2_stream_with_dict(
         // else leaves the dictionary state undefined (liblzma rejects
         // these; the xz-utils bad corpus pins the uncompressed
         // variant as bad-1-lzma2-1).
-        if first_chunk && !(control == 0x01 || (0xE0..=0xFF).contains(&control)) {
-            return Err(LzmaError::Corrupt {
-                reason: format!(
-                    "LZMA2 first chunk control 0x{control:02X} does not reset the dictionary"
-                ),
-            });
+        //
+        // With a preset dictionary (liblzma's `preset_dict`) the
+        // dictionary is NOT "undefined" at stream start — it is the
+        // kept prefix tail — so the reference decoder also accepts a
+        // reset-level-2 chunk (new props, no dict reset) and an
+        // uncompressed `0x02` chunk first. A reset-level-3 chunk or an
+        // uncompressed `0x01` chunk drops the preset dictionary.
+        if first_chunk {
+            let allowed = if seeded {
+                control == 0x01 || control == 0x02 || control >= 0xC0
+            } else {
+                control == 0x01 || control >= 0xE0
+            };
+            if !allowed {
+                return Err(LzmaError::Corrupt {
+                    reason: format!(
+                        "LZMA2 first chunk control 0x{control:02X} does not reset the dictionary"
+                    ),
+                });
+            }
         }
         first_chunk = false;
 
         if control <= 2 {
-            // Uncompressed chunk.
+            // Uncompressed chunk. Control 0x01 resets the dictionary —
+            // for a seeded stream that discards the preset prefix.
+            let dict_reset = control == 0x01;
             if cursor + 2 > input.len() {
                 return Err(LzmaError::Corrupt {
                     reason: "LZMA2 uncompressed chunk truncated".into(),
@@ -146,6 +210,12 @@ pub fn decode_lzma2_stream_with_dict(
                         input.len() - cursor
                     ),
                 });
+            }
+            // In a seeded stream a dictionary reset (0x01) discards the
+            // preset prefix exactly like a reset-level-3 chunk.
+            if dict_reset && seeded {
+                output.clear();
+                seed_len = 0;
             }
             output.extend_from_slice(&input[cursor..cursor + size]);
             cursor += size;
@@ -256,8 +326,10 @@ pub fn decode_lzma2_stream_with_dict(
             2 | 3 => {
                 // Reset state + new properties. Recreate the decoder.
                 if reset_level == 3 {
-                    // Full dictionary reset — clear output.
+                    // Full dictionary reset — clear output (and, for a
+                    // seeded stream, drop the preset prefix).
                     output.clear();
+                    seed_len = 0;
                 }
                 let mut d = Lzma1Decoder::new(lc, lp, pb, dict_size);
                 d.reset_state();
@@ -273,7 +345,7 @@ pub fn decode_lzma2_stream_with_dict(
         }
     }
 
-    Ok((output, cursor))
+    Ok((output, cursor, seed_len))
 }
 
 /// A size-delimited LZMA2 chunk must consume its compressed bytes

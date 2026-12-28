@@ -50,7 +50,31 @@ pub fn xz_compress(input: &[u8]) -> Result<Vec<u8>, LzmaError> {
 /// Returns [`LzmaError::Corrupt`] on parameter validation failure or
 /// internal arithmetic overflow.
 pub fn xz_compress_with_options(input: &[u8], options: &LzmaOptions) -> Result<Vec<u8>, LzmaError> {
-    xz_compress_inner(input, options, None)
+    xz_compress_inner(input, options, None, &[])
+}
+
+/// Compress `input` into an XZ container whose every block is
+/// warm-started from the preset dictionary `prefix` (raw LZMA2
+/// `preset_dict` semantics, see
+/// [`super::lzma2::encode_lzma2_stream_with_prefix`]).
+///
+/// Each block is encoded independently with the same prefix history
+/// and its first LZMA2 chunk is a reset-level-2 chunk (no dictionary
+/// reset), so blocks stay parallelisable and byte-identical to
+/// sequential encoding. **The `.xz` container has no field to signal a
+/// preset dictionary** — the reference container decoders do not know
+/// `prefix` — so a warmed stream is only decodable with the same
+/// prefix: [`crate::lzma::xz_decompress_with_prefix`] (or a raw
+/// LZMA2 decode of the block payload with `preset_dict` set in
+/// liblzma). A stream produced with an empty `prefix` is identical to
+/// [`xz_compress_with_options`].
+#[must_use = "returns the compressed stream"]
+pub fn xz_compress_with_options_and_prefix(
+    input: &[u8],
+    options: &LzmaOptions,
+    prefix: &[u8],
+) -> Result<Vec<u8>, LzmaError> {
+    xz_compress_inner(input, options, None, prefix)
 }
 
 /// Body of [`xz_compress_with_options`]. `workers` overrides the
@@ -61,6 +85,7 @@ fn xz_compress_inner(
     input: &[u8],
     options: &LzmaOptions,
     workers: Option<usize>,
+    prefix: &[u8],
 ) -> Result<Vec<u8>, LzmaError> {
     options.validate()?;
     let mut out = Vec::new();
@@ -104,7 +129,7 @@ fn xz_compress_inner(
     // the payloads are produced. Encode them on scoped worker threads
     // when available — matching reference xz's default multithreaded
     // behavior — and sequentially on wasm/single-block inputs.
-    let payloads = encode_blocks(&blocks, options, workers)?;
+    let payloads = encode_blocks(&blocks, options, workers, prefix)?;
 
     let mut records: Vec<(u64, u64)> = Vec::new();
     for (chunk, lzma2_payload) in blocks.iter().zip(payloads) {
@@ -164,12 +189,13 @@ fn encode_blocks(
     blocks: &[&[u8]],
     options: &LzmaOptions,
     workers: Option<usize>,
+    prefix: &[u8],
 ) -> Result<Vec<Vec<u8>>, LzmaError> {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = workers;
         let encode = |chunk: &&[u8]| {
-            crate::lzma::encoder::lzma2::encode_lzma2_stream_with_options(chunk, options)
+            crate::lzma::encoder::lzma2::encode_lzma2_stream_with_prefix(chunk, options, prefix)
         };
         blocks.iter().map(encode).collect()
     }
@@ -182,7 +208,7 @@ fn encode_blocks(
             })
             .min(MAX_BLOCK_WORKERS)
             .min(blocks.len());
-        encode_blocks_with_workers(blocks, options, workers)
+        encode_blocks_with_workers(blocks, options, workers, prefix)
     }
 }
 
@@ -201,11 +227,12 @@ fn encode_blocks_with_workers(
     blocks: &[&[u8]],
     options: &LzmaOptions,
     workers: usize,
+    prefix: &[u8],
 ) -> Result<Vec<Vec<u8>>, LzmaError> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let encode = |chunk: &&[u8]| {
-        crate::lzma::encoder::lzma2::encode_lzma2_stream_with_options(chunk, options)
+        crate::lzma::encoder::lzma2::encode_lzma2_stream_with_prefix(chunk, options, prefix)
     };
 
     let workers = workers.min(blocks.len());
@@ -451,11 +478,11 @@ mod tests {
         // 200_000 B at 32 KiB blocks = 6 full blocks + a short tail, so
         // any mis-ordering of the reassembly would show.
         assert_eq!(input.len().div_ceil(opts.block_size as usize), 7);
-        let sequential = xz_compress_inner(&input, &opts, Some(1)).expect("encode");
+        let sequential = xz_compress_inner(&input, &opts, Some(1), &[]).expect("encode");
         assert_eq!(xz_decompress(&sequential).expect("decode"), input);
         for workers in [0, 2, 3, 4, 5, 8, 32] {
             assert_eq!(
-                xz_compress_inner(&input, &opts, Some(workers)).expect("encode"),
+                xz_compress_inner(&input, &opts, Some(workers), &[]).expect("encode"),
                 sequential,
                 "workers={workers} diverged from the sequential xz stream"
             );

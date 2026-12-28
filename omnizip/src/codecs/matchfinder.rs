@@ -105,7 +105,7 @@ const HASH_PRIME: u32 = 0x9E37_79B1;
 /// `trailing_zeros` for the first mismatch byte. 5-8× faster than
 /// byte-by-byte on typical inputs.
 pub struct HashChainMatchFinder<'a> {
-    data: &'a [u8],
+    data: MatchSource<'a>,
     head: Vec<u32>,
     prev: Vec<u32>,
     mask: u32,
@@ -121,7 +121,101 @@ pub struct HashChainMatchFinder<'a> {
 
 const SENTINEL: u32 = u32::MAX;
 
+/// Backing bytes for a match finder: the caller's slice, or an owned
+/// `prefix-tail ++ data` buffer for a seeded (warm-start) finder.
+///
+/// Seeded finders keep positions in combined-buffer coordinates
+/// internally (prefix at `[0, prefix_len)`, data after it) and translate
+/// at their public entry points, so callers keep using positions
+/// relative to `data`.
+#[derive(Debug)]
+enum MatchSource<'a> {
+    Borrowed(&'a [u8]),
+    Seeded { buf: Vec<u8>, prefix_len: usize },
+}
+
+impl MatchSource<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(d) => d,
+            Self::Seeded { buf, .. } => buf,
+        }
+    }
+
+    fn prefix_len(&self) -> usize {
+        match self {
+            Self::Borrowed(_) => 0,
+            Self::Seeded { prefix_len, .. } => *prefix_len,
+        }
+    }
+}
+
+/// Build the owned `prefix ++ data` buffer for a seeded finder. Only the
+/// last `dict_size` prefix bytes matter (liblzma's preset-dictionary
+/// rule); returns `(buf, prefix_len)`.
+fn seed_buffer(prefix: &[u8], data: &[u8], dict_size: usize) -> (Vec<u8>, usize) {
+    let keep = prefix.len().min(dict_size);
+    let mut buf = Vec::with_capacity(keep + data.len());
+    buf.extend_from_slice(&prefix[prefix.len() - keep..]);
+    buf.extend_from_slice(data);
+    (buf, keep)
+}
+
 impl<'a> HashChainMatchFinder<'a> {
+    fn bytes(&self) -> &[u8] {
+        self.data.bytes()
+    }
+
+    /// Length of the preset-dictionary prefix (0 when the finder is not
+    /// seeded). Positions handed to the search methods are relative to
+    /// `data`; the prefix occupies `[-prefix_len(), 0)` in that frame.
+    #[must_use]
+    pub fn prefix_len(&self) -> usize {
+        self.data.prefix_len()
+    }
+
+    /// Construct a finder whose window is primed with `prefix`: the
+    /// prefix behaves like the stream history before `data`, so searches
+    /// at `data` positions can return matches reaching into it.
+    ///
+    /// The finder owns a copy of the used prefix tail followed by
+    /// `data` (only the last `dict_size` prefix bytes are kept, matching
+    /// liblzma's preset-dictionary rule). Priming inserts the prefix
+    /// positions into the hash table once, store-only (no searching) —
+    /// the same cost the sequential path pays for those bytes.
+    /// [`reset`](Self::reset) restores the seeded state (prefix
+    /// re-primed, position 0).
+    #[must_use]
+    pub fn new_seeded(prefix: &[u8], data: &'a [u8], config: HashChainConfig) -> Self {
+        let dict_size = config.dict_size.max(4096);
+        let (buf, keep) = seed_buffer(prefix, data, dict_size as usize);
+        let prev_size = (dict_size as usize)
+            .min(buf.len().max(1024))
+            .next_power_of_two();
+        let mask = (prev_size - 1) as u32;
+        let mut finder = Self {
+            data: MatchSource::Seeded {
+                buf,
+                prefix_len: keep,
+            },
+            head: vec![SENTINEL; 1usize << config.hash_log],
+            prev: vec![SENTINEL; prev_size],
+            mask,
+            hash_log: config.hash_log,
+            hash_bytes: config.hash_bytes,
+            cur: 0,
+            max_distance: dict_size,
+            max_chain_length: config.max_chain_length,
+            min_match: config.min_match,
+            nice_match: config.nice_match,
+            max_match_length: config.max_match_length,
+        };
+        while finder.cur < keep {
+            finder.insert_at(finder.cur);
+            finder.cur += 1;
+        }
+        finder
+    }
     /// Construct a match finder over `data` with the given `config`.
     #[must_use]
     pub fn new(data: &'a [u8], config: HashChainConfig) -> Self {
@@ -142,7 +236,7 @@ impl<'a> HashChainMatchFinder<'a> {
             .next_power_of_two();
         let mask = (prev_size - 1) as u32;
         Self {
-            data,
+            data: MatchSource::Borrowed(data),
             head: vec![SENTINEL; 1usize << config.hash_log],
             prev: vec![SENTINEL; prev_size],
             mask,
@@ -171,27 +265,27 @@ impl<'a> HashChainMatchFinder<'a> {
     }
 
     #[must_use]
-    pub const fn position(&self) -> usize {
-        self.cur
+    pub fn position(&self) -> usize {
+        self.cur.saturating_sub(self.prefix_len())
     }
 
-    /// Total input length.
+    /// Total input length (excluding any seeded prefix).
     #[must_use]
-    pub const fn input_len(&self) -> usize {
-        self.data.len()
+    pub fn input_len(&self) -> usize {
+        self.bytes().len() - self.prefix_len()
     }
 
     /// Advance to the next position, inserting the current position
     /// into the hash table and chain. Returns the position advanced
     /// to, or `None` at end-of-input.
     pub fn advance(&mut self) -> Option<usize> {
-        if self.cur >= self.data.len() {
+        if self.cur >= self.bytes().len() {
             return None;
         }
         self.insert_at(self.cur);
         let pos = self.cur;
         self.cur += 1;
-        Some(pos)
+        Some(pos - self.prefix_len())
     }
 
     /// Find the longest match at `pos`. Walks the chain up to
@@ -224,10 +318,11 @@ impl<'a> HashChainMatchFinder<'a> {
         start_len: u32,
         out: &mut Vec<(u32, u32)>,
     ) -> u32 {
-        if pos + 4 > self.data.len() {
+        let pos = pos + self.prefix_len();
+        if pos + 4 > self.bytes().len() {
             return start_len;
         }
-        let h = Self::hash_n(self.data, pos, self.hash_log, self.hash_bytes);
+        let h = Self::hash_n(self.bytes(), pos, self.hash_log, self.hash_bytes);
         let mut candidate = self.head[h];
         if candidate == pos as u32 {
             candidate = self.prev[pos & self.mask as usize];
@@ -245,11 +340,12 @@ impl<'a> HashChainMatchFinder<'a> {
             // at the current best length (hc_find_func's
             // `pb[len_best] == cur[len_best] && pb[0] == cur[0]`).
             if len_best < len_limit
-                && self.data[cand_us + len_best as usize] == self.data[pos + len_best as usize]
-                && self.data[cand_us] == self.data[pos]
+                && self.bytes()[cand_us + len_best as usize]
+                    == self.bytes()[pos + len_best as usize]
+                && self.bytes()[cand_us] == self.bytes()[pos]
             {
-                let max_len = len_limit.min((self.data.len() - pos) as u32);
-                let len = Self::match_length(self.data, pos, cand_us, max_len);
+                let max_len = len_limit.min((self.bytes().len() - pos) as u32);
+                let len = Self::match_length(self.bytes(), pos, cand_us, max_len);
                 if len > len_best {
                     len_best = len;
                     out.push((len, dist as u32));
@@ -268,10 +364,11 @@ impl<'a> HashChainMatchFinder<'a> {
     /// Chain walk capped below the configured depth — for approximate
     /// lookahead where the deferral decision tolerates a shorter best.
     pub fn find_match_capped(&self, pos: usize, cap: u32) -> Option<Lz77Match> {
-        if pos + 4 > self.data.len() {
+        let pos = pos + self.prefix_len();
+        if pos + 4 > self.bytes().len() {
             return None;
         }
-        let h = Self::hash_n(self.data, pos, self.hash_log, self.hash_bytes);
+        let h = Self::hash_n(self.bytes(), pos, self.hash_log, self.hash_bytes);
         let mut candidate = self.head[h];
         // If advance() already inserted pos, head[h] == pos and we'd
         // compute dist=0 (matching ourselves). Skip to the previous
@@ -283,9 +380,9 @@ impl<'a> HashChainMatchFinder<'a> {
         let mut best_dist = 0u32;
         let mut chain = 0u32;
         let max_len = if self.max_match_length > 0 {
-            ((self.data.len() - pos) as u32).min(self.max_match_length)
+            ((self.bytes().len() - pos) as u32).min(self.max_match_length)
         } else {
-            (self.data.len() - pos) as u32
+            (self.bytes().len() - pos) as u32
         };
 
         while candidate != SENTINEL && chain < cap {
@@ -295,7 +392,7 @@ impl<'a> HashChainMatchFinder<'a> {
                 break;
             }
 
-            let len = Self::match_length(self.data, pos, cand_us, max_len);
+            let len = Self::match_length(self.bytes(), pos, cand_us, max_len);
             if len > best_len && len >= self.min_match {
                 best_len = len;
                 best_dist = dist as u32;
@@ -331,6 +428,13 @@ impl<'a> HashChainMatchFinder<'a> {
             *p = SENTINEL;
         }
         self.cur = 0;
+        // A seeded finder restarts at its position 0 with the prefix
+        // re-primed, so it searches exactly like a fresh one.
+        let keep = self.prefix_len();
+        while self.cur < keep {
+            self.insert_at(self.cur);
+            self.cur += 1;
+        }
     }
 
     /// Override the chain-walk depth. 0 = single-probe (fast strategy).
@@ -350,10 +454,11 @@ impl<'a> HashChainMatchFinder<'a> {
     /// because they're more likely to become rep0 in subsequent positions.
     #[must_use]
     pub fn find_closest_match(&self, pos: usize, min_len: u32) -> Option<Lz77Match> {
-        if pos + 4 > self.data.len() {
+        let pos = pos + self.prefix_len();
+        if pos + 4 > self.bytes().len() {
             return None;
         }
-        let h = Self::hash_n(self.data, pos, self.hash_log, self.hash_bytes);
+        let h = Self::hash_n(self.bytes(), pos, self.hash_log, self.hash_bytes);
         let mut candidate = self.head[h];
         if candidate == pos as u32 {
             candidate = self.prev[pos & self.mask as usize];
@@ -362,9 +467,9 @@ impl<'a> HashChainMatchFinder<'a> {
         let max_walk = 8u32;
         let mut chain = 0u32;
         let max_len = if self.max_match_length > 0 {
-            ((self.data.len() - pos) as u32).min(self.max_match_length)
+            ((self.bytes().len() - pos) as u32).min(self.max_match_length)
         } else {
-            (self.data.len() - pos) as u32
+            (self.bytes().len() - pos) as u32
         };
         let limit = min_len.min(max_len);
         while candidate != SENTINEL && chain < max_walk {
@@ -373,7 +478,7 @@ impl<'a> HashChainMatchFinder<'a> {
             if dist == 0 || dist as u32 > self.max_distance {
                 break;
             }
-            let len = Self::match_length(self.data, pos, cand_us, max_len);
+            let len = Self::match_length(self.bytes(), pos, cand_us, max_len);
             if len >= limit {
                 return Some(Lz77Match {
                     distance: dist as u32,
@@ -392,10 +497,12 @@ impl<'a> HashChainMatchFinder<'a> {
     /// usable match at `pos`.
     #[must_use]
     pub fn match_len_between(&self, pos: usize, back: usize, max_len: u32) -> u32 {
-        if back >= pos || pos >= self.data.len() {
+        let pos = pos + self.prefix_len();
+        let back = back + self.prefix_len();
+        if back >= pos || pos >= self.bytes().len() {
             return 0;
         }
-        Self::match_length(self.data, pos, back, max_len)
+        Self::match_length(self.bytes(), pos, back, max_len)
     }
 
     /// Collect up to `max_count` candidate matches at `pos`, one per
@@ -465,18 +572,19 @@ impl<'a> HashChainMatchFinder<'a> {
         out: &mut Vec<Lz77Match>,
     ) {
         out.clear();
-        if pos + 4 > self.data.len() || max_count == 0 {
+        let pos = pos + self.prefix_len();
+        if pos + 4 > self.bytes().len() || max_count == 0 {
             return;
         }
-        let h = Self::hash_n(self.data, pos, self.hash_log, self.hash_bytes);
+        let h = Self::hash_n(self.bytes(), pos, self.hash_log, self.hash_bytes);
         let mut candidate = self.head[h];
         if candidate == pos as u32 {
             candidate = self.prev[pos & self.mask as usize];
         }
         let max_len = if self.max_match_length > 0 {
-            ((self.data.len() - pos) as u32).min(self.max_match_length)
+            ((self.bytes().len() - pos) as u32).min(self.max_match_length)
         } else {
-            (self.data.len() - pos) as u32
+            (self.bytes().len() - pos) as u32
         };
         let nice = self.nice_match.min(max_len);
         let mut patience = max_patience;
@@ -487,7 +595,7 @@ impl<'a> HashChainMatchFinder<'a> {
             if dist == 0 || u32::try_from(dist).unwrap_or(u32::MAX) > self.max_distance {
                 break;
             }
-            let len = Self::match_length(self.data, pos, cand_us, max_len);
+            let len = Self::match_length(self.bytes(), pos, cand_us, max_len);
             if len >= self.min_match {
                 let m = Lz77Match {
                     distance: dist as u32,
@@ -534,7 +642,7 @@ impl<'a> HashChainMatchFinder<'a> {
             self.prev.resize(prev_size, SENTINEL);
         }
         self.mask = (prev_size - 1) as u32;
-        self.data = data;
+        self.data = MatchSource::Borrowed(data);
         self.max_distance = dict_size;
         self.cur = 0;
         self.reset();
@@ -560,10 +668,10 @@ impl<'a> HashChainMatchFinder<'a> {
 
     /// Insert `pos` into the hash table + chain.
     fn insert_at(&mut self, pos: usize) {
-        if pos + self.hash_bytes as usize > self.data.len() {
+        if pos + self.hash_bytes as usize > self.bytes().len() {
             return;
         }
-        let h = Self::hash_n(self.data, pos, self.hash_log, self.hash_bytes);
+        let h = Self::hash_n(self.bytes(), pos, self.hash_log, self.hash_bytes);
         let prev_pos = self.head[h];
         self.prev[pos & self.mask as usize] = prev_pos;
         self.head[h] = pos as u32;
@@ -584,7 +692,7 @@ impl<'a> HashChainMatchFinder<'a> {
     /// safe (inserting more positions never disturbs existing links;
     /// `head` always holds the most recent position per bucket).
     pub fn prime_until(&mut self, pos: usize) {
-        let end = pos.min(self.data.len());
+        let end = (pos + self.prefix_len()).min(self.bytes().len());
         while self.cur < end {
             self.insert_at(self.cur);
             self.cur += 1;
@@ -805,6 +913,110 @@ mod tests {
         let m = mf.find_match(12).expect("should find match at pos 12");
         assert_eq!(m.distance, 12);
         assert!(m.length >= 5);
+    }
+
+    fn seeded_cfg(dict_size: u32) -> HashChainConfig {
+        HashChainConfig {
+            min_match: 3,
+            max_chain_length: 256,
+            nice_match: 0,
+            dict_size,
+            hash_log: 16,
+            hash_bytes: 4,
+            max_match_length: 273,
+        }
+    }
+
+    #[test]
+    fn seeded_finder_matches_into_the_prefix() {
+        let prefix = b"the quick brown fox jumps over the lazy dog; ";
+        let data = b"the quick brown fox jumps over the";
+        let mut mf = HashChainMatchFinder::new_seeded(prefix, data, seeded_cfg(4096));
+        assert_eq!(mf.prefix_len(), prefix.len());
+        assert_eq!(mf.input_len(), data.len());
+        assert_eq!(mf.position(), 0);
+        mf.advance();
+        let m = mf.find_match(0).expect("match reaching into the prefix");
+        assert_eq!(m.distance as usize, prefix.len());
+        assert!(m.length >= 25, "len {}", m.length);
+        // The match really is the prefix bytes.
+        let back = prefix.len() - m.distance as usize;
+        assert_eq!(
+            &data[..m.length as usize],
+            &prefix[back..back + m.length as usize]
+        );
+    }
+
+    #[test]
+    fn seeded_finder_equals_combined_buffer_finder() {
+        let prefix = b"header 0001 shared prefix payload alpha beta gamma\nheader 0002 ".repeat(3);
+        let mut data = Vec::new();
+        for block in 0..12 {
+            data.extend_from_slice(format!("header 000{block} shared prefix payload ").as_bytes());
+            data.extend(
+                std::iter::repeat([b'p', b'q', b'0' + block])
+                    .take(7)
+                    .flatten(),
+            );
+        }
+        let cfg = seeded_cfg(4096);
+        let mut seeded = HashChainMatchFinder::new_seeded(&prefix, &data, cfg);
+        let combined: Vec<u8> = [&prefix[..], &data[..]].concat();
+        let mut plain = HashChainMatchFinder::new(&combined, cfg);
+        for _ in 0..prefix.len() {
+            plain.advance();
+        }
+        let mut data_pos = 0usize;
+        while seeded.advance().is_some() {
+            assert_eq!(seeded.position(), data_pos + 1);
+            assert!(plain.advance().is_some());
+            let a = seeded.find_match(data_pos);
+            let b = plain.find_match(prefix.len() + data_pos);
+            assert_eq!(
+                a.map(|m| (m.distance, m.length)),
+                b.map(|m| (m.distance, m.length)),
+                "mismatch at data pos {data_pos}"
+            );
+            data_pos += 1;
+        }
+        assert_eq!(data_pos, data.len());
+    }
+
+    #[test]
+    fn seeded_finder_keeps_only_the_dict_tail_and_resets() {
+        // Prefix far larger than the dictionary: only the tail is kept.
+        let mut prefix = vec![b'Z'; 10_000];
+        prefix.extend_from_slice(b"MARKER-PATTERN-1234567890");
+        let data = b"MARKER-PATTERN-1234567890 repeat";
+        let mut mf = HashChainMatchFinder::new_seeded(&prefix, data, seeded_cfg(4096));
+        assert_eq!(mf.prefix_len(), 4096);
+        mf.advance();
+        let m = mf.find_match(0).expect("tail match");
+        assert!(m.distance as usize <= 4096);
+        assert!(m.length >= 20);
+
+        // Reset restores the seeded state exactly: the same search
+        // after re-advancing yields the same match.
+        let first = m;
+        mf.reset();
+        assert_eq!(mf.position(), 0);
+        mf.advance();
+        let again = mf.find_match(0).expect("match after reset");
+        assert_eq!(
+            (first.distance, first.length),
+            (again.distance, again.length)
+        );
+        // Progressing then resetting returns to the same primed state.
+        for _ in 0..10 {
+            mf.advance();
+        }
+        mf.reset();
+        mf.advance();
+        let third = mf.find_match(0).expect("match after second reset");
+        assert_eq!(
+            (first.distance, first.length),
+            (third.distance, third.length)
+        );
     }
 }
 
@@ -1885,7 +2097,7 @@ mod bank_tests {
 /// bounded by the dictionary regardless of input length.
 #[derive(Debug)]
 pub struct Bt4MatchFinder<'a> {
-    data: &'a [u8],
+    data: MatchSource<'a>,
     /// Layout mirrors xz: [0..1024) = 2-byte hash, [1024..1024+65536)
     /// = 3-byte hash, rest = 4-byte hash.
     hash: Vec<u32>,
@@ -1927,6 +2139,56 @@ impl<'a> Bt4MatchFinder<'a> {
     /// `depth` 0 selects xz's auto depth (16 + nice_len / 2).
     #[must_use]
     pub fn new(data: &'a [u8], dict_size: u32, nice_len: u32, depth: u32) -> Self {
+        Self::from_source(MatchSource::Borrowed(data), dict_size, nice_len, depth)
+    }
+
+    /// Construct a finder whose tree is primed with `prefix`: the prefix
+    /// behaves like the stream history before `data`, so searches at
+    /// `data` positions can return matches reaching back into it.
+    ///
+    /// The finder owns a copy of the used prefix tail followed by
+    /// `data` (only the last `dict_size` prefix bytes are kept, matching
+    /// liblzma's preset-dictionary rule). Priming inserts every prefix
+    /// position into the hash tables and binary tree once, without
+    /// searching. Positions handed to [`find`](Self::find) /
+    /// [`skip`](Self::skip) stay relative to `data`; reported match
+    /// distances are true stream distances and may exceed the position
+    /// when the match reaches into the prefix.
+    #[must_use]
+    pub fn new_seeded(
+        prefix: &[u8],
+        data: &'a [u8],
+        dict_size: u32,
+        nice_len: u32,
+        depth: u32,
+    ) -> Self {
+        let (buf, keep) = seed_buffer(prefix, data, dict_size.max(1024) as usize);
+        let mut finder = Self::from_source(
+            MatchSource::Seeded {
+                buf,
+                prefix_len: keep,
+            },
+            dict_size,
+            nice_len,
+            depth,
+        );
+        for p in 0..keep {
+            finder.skip_combined(p);
+        }
+        finder
+    }
+
+    /// Length of the preset-dictionary prefix (0 when not seeded).
+    #[must_use]
+    pub fn prefix_len(&self) -> usize {
+        self.data.prefix_len()
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.data.bytes()
+    }
+
+    fn from_source(source: MatchSource<'a>, dict_size: u32, nice_len: u32, depth: u32) -> Self {
         let dict_size = dict_size.max(1024).next_power_of_two();
         let mut hs = dict_size - 1;
         hs |= hs >> 1;
@@ -1941,14 +2203,23 @@ impl<'a> Bt4MatchFinder<'a> {
         let hash4_size = (hs + 1) as usize;
         let nice_len = nice_len.clamp(4, 273);
         let depth = if depth == 0 { 16 + nice_len / 2 } else { depth };
+        // The cyclic ring only has to separate the positions that can
+        // coexist in the window. A buffer shorter than the dictionary
+        // never references a position before its own start, so with
+        // `window >= buffer.len()` no two live positions share a ring
+        // slot and every tree link is identical to the dictionary-sized
+        // ring — while a level-9 64 MiB dictionary on a 4 MiB input
+        // allocates 8 MiB of tree slots instead of 512 MiB.
+        let total = source.bytes().len();
+        let window = total.max(1024).next_power_of_two().min(dict_size as usize) as u32;
         Self {
-            data,
+            data: source,
             hash: vec![BT4_EMPTY; HASH_2_SIZE + HASH_3_SIZE + hash4_size],
             hash4_offset: HASH_2_SIZE + HASH_3_SIZE,
             hash4_mask: hs,
-            son: vec![BT4_EMPTY; dict_size as usize * 2],
-            cyclic_mask: dict_size - 1,
-            cyclic_size: dict_size,
+            son: vec![BT4_EMPTY; window as usize * 2],
+            cyclic_mask: window - 1,
+            cyclic_size: window,
             depth,
             nice_len,
             crc_table: crc32_low_table(),
@@ -1961,7 +2232,7 @@ impl<'a> Bt4MatchFinder<'a> {
     }
 
     fn hash_indexes(&self, pos: usize) -> (usize, usize, usize) {
-        let d = self.data;
+        let d = self.bytes();
         let temp = self.crc_table[d[pos] as usize] ^ u32::from(d[pos + 1]);
         let h3 = (temp ^ (u32::from(d[pos + 2]) << 8)) & (HASH_3_SIZE as u32 - 1);
         let h4 = (temp ^ (u32::from(d[pos + 2]) << 8) ^ (self.crc_table[d[pos + 3] as usize] << 5))
@@ -1977,38 +2248,32 @@ impl<'a> Bt4MatchFinder<'a> {
     /// appending the improving-length ladder as `(length, dist0)`
     /// pairs. Returns the longest length.
     pub fn find(&mut self, pos: usize, out: &mut Vec<(u32, u32)>) -> u32 {
-        let avail = (self.data.len() - pos) as u32;
+        let pos = pos + self.prefix_len();
+        let data = self.data.bytes();
+        let pos32 = pos as u32;
+        let cyclic_size = self.cyclic_size;
+        let avail = (data.len() - pos) as u32;
         let len_limit = self.nice_len.min(avail);
 
         let (h2, h3, h4) = self.hash_indexes(pos);
         let old2 = self.hash[h2];
         let old3 = self.hash[h3];
         let cur_match = self.hash[h4];
-        self.hash[h2] = pos as u32;
-        self.hash[h3] = pos as u32;
-        self.hash[h4] = pos as u32;
+        self.hash[h2] = pos32;
+        self.hash[h3] = pos32;
+        self.hash[h4] = pos32;
 
-        let valid = |old: u32, pos: usize| {
-            old != BT4_EMPTY && old < pos as u32 && (pos as u32 - old) < self.cyclic_size
-        };
+        let valid = |old: u32| old != BT4_EMPTY && old < pos32 && (pos32 - old) < cyclic_size;
 
-        let mut delta2 = if valid(old2, pos) {
-            pos as u32 - old2
-        } else {
-            0
-        };
-        let delta3 = if valid(old3, pos) {
-            pos as u32 - old3
-        } else {
-            0
-        };
+        let mut delta2 = if valid(old2) { pos32 - old2 } else { 0 };
+        let delta3 = if valid(old3) { pos32 - old3 } else { 0 };
         let mut len_best = 1u32;
 
-        if delta2 != 0 && self.data[pos - delta2 as usize] == self.data[pos] {
+        if delta2 != 0 && data[pos - delta2 as usize] == data[pos] {
             len_best = 2;
             out.push((2, delta2 - 1));
         }
-        if delta3 != 0 && delta3 != delta2 && self.data[pos - delta3 as usize] == self.data[pos] {
+        if delta3 != 0 && delta3 != delta2 && data[pos - delta3 as usize] == data[pos] {
             len_best = 3;
             out.push((3, delta3 - 1));
             delta2 = delta3;
@@ -2017,31 +2282,38 @@ impl<'a> Bt4MatchFinder<'a> {
             let limit = len_limit as usize;
             let back = pos - delta2 as usize;
             len_best = Self::match_len_windows(
-                &self.data[back..back + limit],
-                &self.data[pos..pos + limit],
+                &data[back..back + limit],
+                &data[pos..pos + limit],
                 len_best,
                 len_limit,
             );
             last.0 = len_best;
             if len_best == len_limit {
-                self.tree_walk(pos, cur_match, len_limit, len_best, None);
+                // Restructure only: record-mode pushes would target an
+                // empty ladder (the caller already has `len_best` capped
+                // at `len_limit`).
+                self.tree_walk::<false>(pos, cur_match, len_limit, len_best, out);
                 return len_best;
             }
         }
         if len_best < 3 {
             len_best = 3;
         }
-        self.tree_walk(pos, cur_match, len_limit, len_best, Some(out));
+        self.tree_walk::<true>(pos, cur_match, len_limit, len_best, out);
         out.last().map_or(len_best, |m| m.0.max(len_best))
     }
 
     /// Port of `lzma_mf_bt4_skip`: insert `pos` without reporting
     /// matches.
     pub fn skip(&mut self, pos: usize) {
-        if pos + 4 > self.data.len() {
+        self.skip_combined(pos + self.prefix_len());
+    }
+
+    fn skip_combined(&mut self, pos: usize) {
+        if pos + 4 > self.bytes().len() {
             return;
         }
-        let avail = (self.data.len() - pos) as u32;
+        let avail = (self.bytes().len() - pos) as u32;
         let len_limit = self.nice_len.min(avail);
         let (h2, h3, h4) = self.hash_indexes(pos);
         let cur_match = self.hash[h4];
@@ -2056,7 +2328,10 @@ impl<'a> Bt4MatchFinder<'a> {
     /// repetitive data skip most positions) compiles without the
     /// recording machinery.
     fn skip_walk(&mut self, pos: usize, cur_match_in: u32, len_limit: u32) {
-        let cyclic_pos = (pos as u32) & self.cyclic_mask;
+        let cyclic_mask = self.cyclic_mask;
+        let cyclic_size = self.cyclic_size;
+        let pos32 = pos as u32;
+        let cyclic_pos = pos32 & cyclic_mask;
         let mut ptr0 = ((cyclic_pos << 1) + 1) as usize;
         let mut ptr1 = (cyclic_pos << 1) as usize;
         let mut len0 = 0u32;
@@ -2065,19 +2340,20 @@ impl<'a> Bt4MatchFinder<'a> {
         let mut depth_left = self.depth;
         let empty = BT4_EMPTY;
         let limit = len_limit as usize;
-        let data = self.data;
+        let data = self.data.bytes();
         let cur = &data[pos..pos + limit];
+        let son: &mut [u32] = &mut self.son;
 
         loop {
-            let delta = (pos as u32).wrapping_sub(cur_match);
-            if depth_left == 0 || cur_match == empty || delta >= self.cyclic_size {
-                self.son[ptr0] = empty;
-                self.son[ptr1] = empty;
+            let delta = pos32.wrapping_sub(cur_match);
+            if depth_left == 0 || cur_match == empty || delta >= cyclic_size {
+                son[ptr0] = empty;
+                son[ptr1] = empty;
                 return;
             }
             depth_left -= 1;
 
-            let pair = (((cyclic_pos.wrapping_sub(delta)) & self.cyclic_mask) << 1) as usize;
+            let pair = (((cyclic_pos.wrapping_sub(delta)) & cyclic_mask) << 1) as usize;
             let pb = pos - delta as usize;
             let back = &data[pb..pb + limit];
             let mut len = len0.min(len1) as usize;
@@ -2085,23 +2361,23 @@ impl<'a> Bt4MatchFinder<'a> {
             if back[len] == cur[len] {
                 len = Self::match_len_windows(back, cur, (len + 1) as u32, len_limit) as usize;
                 if len == limit {
-                    self.son[ptr1] = self.son[pair];
-                    self.son[ptr0] = self.son[pair + 1];
+                    son[ptr1] = son[pair];
+                    son[ptr0] = son[pair + 1];
                     return;
                 }
             }
 
-            if back[len] < cur[len] {
-                self.son[ptr1] = cur_match;
-                ptr1 = pair + 1;
-                cur_match = self.son[ptr1];
-                len1 = len as u32;
-            } else {
-                self.son[ptr0] = cur_match;
-                ptr0 = pair;
-                cur_match = self.son[ptr0];
-                len0 = len as u32;
-            }
+            // Branchless direction update (same as `tree_walk`): the
+            // lexicographic direction is ~50/50 on text.
+            let go_right = back[len] < cur[len];
+            let write_idx = if go_right { ptr1 } else { ptr0 };
+            son[write_idx] = cur_match;
+            let next_idx = pair + usize::from(go_right);
+            cur_match = son[next_idx];
+            ptr1 = if go_right { next_idx } else { ptr1 };
+            ptr0 = if go_right { ptr0 } else { next_idx };
+            len1 = if go_right { len as u32 } else { len1 };
+            len0 = if go_right { len0 } else { len as u32 };
         }
     }
 
@@ -2135,17 +2411,22 @@ impl<'a> Bt4MatchFinder<'a> {
         len as u32
     }
 
-    /// Shared body of `bt_find_func` / `bt_skip_func`. `out` None =
-    /// skip mode.
-    fn tree_walk(
+    /// Shared body of `bt_find_func` / `bt_skip_func`. `RECORD` is a
+    /// const generic so the recording (`find`) and non-recording
+    /// (early-exit restructure) instantiations compile without the
+    /// per-improvement `Option` check.
+    fn tree_walk<const RECORD: bool>(
         &mut self,
         pos: usize,
         cur_match_in: u32,
         len_limit: u32,
         len_best_in: u32,
-        mut out: Option<&mut Vec<(u32, u32)>>,
+        out: &mut Vec<(u32, u32)>,
     ) {
-        let cyclic_pos = (pos as u32) & self.cyclic_mask;
+        let cyclic_mask = self.cyclic_mask;
+        let cyclic_size = self.cyclic_size;
+        let pos32 = pos as u32;
+        let cyclic_pos = pos32 & cyclic_mask;
         let mut ptr0 = ((cyclic_pos << 1) + 1) as usize;
         let mut ptr1 = (cyclic_pos << 1) as usize;
         let mut len0 = 0u32;
@@ -2155,7 +2436,8 @@ impl<'a> Bt4MatchFinder<'a> {
         let mut depth_left = self.depth;
         let empty = BT4_EMPTY;
         let limit = len_limit as usize;
-        let data = self.data;
+        let data = self.data.bytes();
+        let son: &mut [u32] = &mut self.son;
         // Both windows have `limit` bytes: `pos + limit <= data.len()`
         // by construction (`limit = nice_len.min(avail)`) and
         // `pb < pos` so `pb + limit < pos + limit`. Slicing once per
@@ -2164,15 +2446,15 @@ impl<'a> Bt4MatchFinder<'a> {
         let cur = &data[pos..pos + limit];
 
         loop {
-            let delta = (pos as u32).wrapping_sub(cur_match);
-            if depth_left == 0 || delta >= self.cyclic_size || cur_match == empty {
-                self.son[ptr0] = empty;
-                self.son[ptr1] = empty;
+            let delta = pos32.wrapping_sub(cur_match);
+            if depth_left == 0 || delta >= cyclic_size || cur_match == empty {
+                son[ptr0] = empty;
+                son[ptr1] = empty;
                 return;
             }
             depth_left -= 1;
 
-            let pair_base = ((cyclic_pos.wrapping_sub(delta)) & self.cyclic_mask) << 1;
+            let pair_base = ((cyclic_pos.wrapping_sub(delta)) & cyclic_mask) << 1;
             let pair = pair_base as usize;
             let pb = pos - delta as usize;
             let back = &data[pb..pb + limit];
@@ -2197,23 +2479,23 @@ impl<'a> Bt4MatchFinder<'a> {
                             as usize;
                         if len_best < len as u32 {
                             len_best = len as u32;
-                            if let Some(o) = out.as_deref_mut() {
-                                o.push((len as u32, delta - 1));
+                            if RECORD {
+                                out.push((len as u32, delta - 1));
                             }
                             if len == limit {
-                                let p1 = self.son[pair];
-                                let p0 = self.son[pair + 1];
-                                self.son[ptr1] = p1;
-                                self.son[ptr0] = p0;
+                                let p1 = son[pair];
+                                let p0 = son[pair + 1];
+                                son[ptr1] = p1;
+                                son[ptr0] = p0;
                                 return;
                             }
                         }
                         if len >= limit {
                             // Matches the byte-wise path's failed
                             // `len < len_limit` guard: left branch.
-                            self.son[ptr0] = cur_match;
+                            son[ptr0] = cur_match;
                             ptr0 = pair;
-                            cur_match = self.son[ptr0];
+                            cur_match = son[ptr0];
                             len0 = len as u32;
                             continue;
                         }
@@ -2222,8 +2504,8 @@ impl<'a> Bt4MatchFinder<'a> {
                         len += (x.trailing_zeros() as usize) >> 3;
                         if len_best < len as u32 {
                             len_best = len as u32;
-                            if let Some(o) = out.as_deref_mut() {
-                                o.push((len as u32, delta - 1));
+                            if RECORD {
+                                out.push((len as u32, delta - 1));
                             }
                         }
                         back[len] < cur[len]
@@ -2232,14 +2514,14 @@ impl<'a> Bt4MatchFinder<'a> {
                     len = Self::match_len_windows(back, cur, (len + 1) as u32, len_limit) as usize;
                     if len_best < len as u32 {
                         len_best = len as u32;
-                        if let Some(o) = out.as_deref_mut() {
-                            o.push((len as u32, delta - 1));
+                        if RECORD {
+                            out.push((len as u32, delta - 1));
                         }
                         if len == limit {
-                            let p1 = self.son[pair];
-                            let p0 = self.son[pair + 1];
-                            self.son[ptr1] = p1;
-                            self.son[ptr0] = p0;
+                            let p1 = son[pair];
+                            let p0 = son[pair + 1];
+                            son[ptr1] = p1;
+                            son[ptr0] = p0;
                             return;
                         }
                     }
@@ -2253,17 +2535,17 @@ impl<'a> Bt4MatchFinder<'a> {
                 // mispredicts constantly. Select the target slot and
                 // counters with csel-friendly expressions instead.
                 let write_idx = if go_right { ptr1 } else { ptr0 };
-                self.son[write_idx] = cur_match;
+                son[write_idx] = cur_match;
                 let next_idx = pair + usize::from(go_right);
-                cur_match = self.son[next_idx];
+                cur_match = son[next_idx];
                 ptr1 = if go_right { next_idx } else { ptr1 };
                 ptr0 = if go_right { ptr0 } else { next_idx };
                 len1 = if go_right { len as u32 } else { len1 };
                 len0 = if go_right { len0 } else { len as u32 };
             } else {
-                self.son[ptr0] = cur_match;
+                son[ptr0] = cur_match;
                 ptr0 = pair;
-                cur_match = self.son[ptr0];
+                cur_match = son[ptr0];
                 len0 = len as u32;
             }
         }
@@ -2324,5 +2606,70 @@ mod bt4_tests {
                 assert!(dist < dict, "dist {dist} beyond window {dict}");
             }
         }
+    }
+
+    #[test]
+    fn seeded_bt4_finds_matches_into_the_prefix() {
+        let prefix = b"the quick brown fox jumps over the lazy dog; ".repeat(2);
+        let data = b"the quick brown fox jumps over the lazy dog and then".as_slice();
+        let combined: Vec<u8> = [&prefix[..], data].concat();
+        let mut mf = Bt4MatchFinder::new_seeded(&prefix, data, 1 << 16, 64, 0);
+        assert_eq!(mf.prefix_len(), prefix.len());
+        let mut out = Vec::new();
+        let mut best = 0u32;
+        let mut saw_prefix_ref = false;
+        for pos in 0..data.len() - 4 {
+            out.clear();
+            best = best.max(mf.find(pos, &mut out));
+            for &(len, dist) in &out {
+                let back = pos as isize - dist as isize - 1;
+                assert!(
+                    back >= -(prefix.len() as isize),
+                    "dist {dist} out of window"
+                );
+                let b = (prefix.len() as isize + back) as usize;
+                let p = prefix.len() + pos;
+                assert_eq!(
+                    &combined[b..b + len as usize],
+                    &combined[p..p + len as usize],
+                    "ladder entry ({len}, {dist}) at pos {pos}"
+                );
+                if back < 0 {
+                    saw_prefix_ref = true;
+                }
+            }
+        }
+        assert!(
+            saw_prefix_ref,
+            "expected at least one match into the prefix"
+        );
+        assert!(best >= 20, "expected a long prefix match, got {best}");
+    }
+
+    #[test]
+    fn seeded_bt4_equals_combined_buffer_finder_and_truncates_tail() {
+        let prefix = b"alpha beta gamma delta alpha beta gamma delta ".repeat(4);
+        let data = b"alpha beta gamma delta epsilon alpha beta gamma delta";
+        let combined: Vec<u8> = [&prefix[..], &data[..]].concat();
+        let dict = 1 << 16;
+        let mut seeded = Bt4MatchFinder::new_seeded(&prefix, data, dict, 64, 0);
+        let mut plain = Bt4MatchFinder::new(&combined, dict, 64, 0);
+        for p in 0..prefix.len() {
+            plain.skip(p);
+        }
+        let mut out_a = Vec::new();
+        let mut out_b = Vec::new();
+        for pos in 0..data.len() - 4 {
+            out_a.clear();
+            out_b.clear();
+            let a = seeded.find(pos, &mut out_a);
+            let b = plain.find(prefix.len() + pos, &mut out_b);
+            assert_eq!(a, b, "length mismatch at pos {pos}");
+            assert_eq!(out_a, out_b, "ladder mismatch at pos {pos}");
+        }
+        // The kept prefix is capped at dict_size (liblzma tail rule).
+        let big_prefix = vec![b'a'; 5000];
+        let mf = Bt4MatchFinder::new_seeded(&big_prefix, b"aaaa", 4096, 64, 0);
+        assert_eq!(mf.prefix_len(), 4096);
     }
 }
