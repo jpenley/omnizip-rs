@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Document that `omnizip::zpaq` is omnizip's own context-mixing codec and wire format (`ZPAQ\0` container) — it is not wire-compatible with the third-party `zpaq` 7.15 CLI format, and interop with the reference zpaq tool is out of scope ([#900](https://github.com/omnizip/omnizip-rs/issues/900)). No behavior change.
+
 ### Other
 
 - Warm-start preset-dictionary LZMA2/xz + max-ratio walk speedups by @[object]
