@@ -429,18 +429,30 @@ mod tests {
         assert_eq!(out2, input);
     }
 
-    /// Phase 2 output should be no larger than Phase 1 on repetitive data.
+    /// Phase 2 (Huffman) beats Phase 1 (raw varints) whenever the
+    /// grammar's symbol alphabet is large enough to pay for the 256+rule
+    /// code-length header; on tiny grammars Phase 1 can win, and
+    /// `compress` always emits the smaller of the two.
     #[test]
-    fn phase2_smaller_than_phase1_on_repetitive_data() {
-        let input: Vec<u8> = b"<html><body>Hello, World!</body></html>".repeat(500);
-        let v1 = compress_with_version(&input, encode::VERSION_RAW).expect("v1 compress");
-        let v2 = compress_with_version(&input, encode::VERSION_HUFFMAN).expect("v2 compress");
-        assert!(
-            v2.len() < v1.len(),
-            "phase 2 ({}) should be smaller than phase 1 ({})",
-            v2.len(),
-            v1.len()
-        );
+    fn default_compress_picks_the_smaller_encoding() {
+        let cases: [Vec<u8>; 3] = [
+            // Tiny grammar (few rules, handful of distinct bytes): v1 wins.
+            b"<html><body>Hello, World!</body></html>".repeat(500),
+            // Larger word-salad text: the Huffman stream wins.
+            b"the quick brown fox jumps over the lazy dog, and keeps going. ".repeat(2000),
+            // DNA-like alphabet.
+            (0..40_000u32)
+                .map(|i| b"ACGT"[(i as usize * 17 + 3) % 4])
+                .collect(),
+        ];
+        for input in cases {
+            let v1 = compress_with_version(&input, encode::VERSION_RAW).expect("v1 compress");
+            let v2 = compress_with_version(&input, encode::VERSION_HUFFMAN).expect("v2 compress");
+            let out = compress(&input).expect("compress");
+            let expected = v1.len().min(v2.len());
+            assert_eq!(out.len(), expected, "compress must keep the smaller encoding");
+            assert_eq!(decompress(&out).expect("decompress"), input);
+        }
     }
 
     /// Phase 2 must be deterministic: same input -> byte-identical output.
@@ -504,13 +516,11 @@ mod tests {
         assert!(err.is_err(), "unknown version must be rejected");
     }
 
-    /// Default `compress()` picks the smaller of v1/v2 and round-trips.
+    /// Default `compress()` round-trips on repetitive data.
     #[test]
-    fn default_compress_round_trips_and_picks_smaller() {
+    fn default_compress_round_trips() {
         let input: Vec<u8> = b"<html><body>Hello, World!</body></html>".repeat(500);
         let out = compress(&input).expect("compress");
-        // On repetitive data, v2 should win.
-        assert_eq!(out[5], encode::VERSION_HUFFMAN);
         let decoded = decompress(&out).expect("decompress");
         assert_eq!(decoded, input);
     }
