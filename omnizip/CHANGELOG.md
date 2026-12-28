@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Rustfmt the phase-2 selection test by @[object]
+- Batch rule extraction, Manber-Myers SA, shared Huffman lengths by @[object]
+
 ### Changed
 
 - GLZA encoder throughput: the grammar builder now batches rule extraction (occurrence positions come from the suffix array, a covered-position map resolves overlaps, and the working sequence is rebuilt once per pass), builds the suffix array with Manber-Myers doubling over symbol codes, finds LCP runs with a monotonic stack, and delegates Huffman code lengths to the shared package-merge builder. A 32 KiB corpus encodes in ~10–30 ms (was ~5–20 s) and a 1 MiB corpus at about 1 MiB/s; rule extraction stops once the best gain drops below 16. Ratios improve on every corpus tested against the previous encoder (32 KiB text 0.168 vs 0.182, DNA 0.297 vs 0.299) and periodic/constant inputs collapse far further (32 KiB all-zero 79 B vs 1303 B, repeated HTML 112 B vs 1142 B). The wire format is unchanged and existing streams decode as before ([#901](https://github.com/omnizip/omnizip-rs/issues/901)).
