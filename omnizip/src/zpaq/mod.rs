@@ -1,11 +1,18 @@
-//! omnizip-zpaq — pure-Rust ZPAQ context-mixing archival codec.
+//! omnizip-zpaq — omnizip's ZPAQ context-mixing archival codec.
 //!
-//! Phase 2 implementation: four prediction models (order-0, order-1,
-//! order-2 byte-context, and a match model) are combined via an adaptive
-//! logistic mixer ([`mixer::Mixer`]) that drives the binary arithmetic
-//! coder. The container format wraps the coded bitstream with an 11-byte
-//! header carrying the magic, version, model configuration id, and
+//! Four prediction models (order-0, order-1, order-2 byte-context, and a
+//! match model) are combined via an adaptive logistic mixer
+//! ([`mixer::Mixer`]) that drives the binary arithmetic coder. The
+//! container format wraps the coded bitstream with an 11-byte header
+//! carrying the magic, version, model configuration id, and
 //! uncompressed size.
+//!
+//! This is omnizip's own codec and wire format (`ZPAQ\0` container): it
+//! is **not** wire-compatible with the third-party `zpaq` 7.15 CLI
+//! format (`zPQ` streams / journaling archives) and does not read or
+//! emit those streams. Interop with the reference zpaq tool is out of
+//! scope (omnizip#900): omnizip's `zpaq` is the format this crate
+//! defines and ships.
 //!
 //! ## Public API
 //!
