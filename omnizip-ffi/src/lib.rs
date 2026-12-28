@@ -268,23 +268,28 @@ unsafe fn try_decompress(
             "ppmd7" | "ppmd8" => {
                 let (variant, _order, mem) = parse_ppmd_name(&name)
                     .map_err(|e| e.to_string())?;
-                // The container carries its own size (magic + order +
-                // u32 LE at bytes 6..10); expected_len is a cross-check
-                // there, so feed the container's value, not a sentinel.
-                if data.len() < 10 {
-                    return Err("ppmd container too short".to_string());
-                }
-                let expected =
-                    u32::from_le_bytes([data[6], data[7], data[8], data[9]]) as usize;
-                match variant {
-                    7 => omnizip::ppmd::ppmd7::codec::decompress_with_budget(
-                        data, expected, mem,
-                    )
-                    .map_err(|e| e.to_string()),
-                    _ => omnizip::ppmd::ppmd8::codec::decompress_with_budget(
-                        data, expected, mem,
-                    )
-                    .map_err(|e| e.to_string()),
+                // The container carries its own size; expected_len is a
+                // cross-check there, so feed the container's value, not
+                // a sentinel. PPMd7's 14-byte container (7-Zip-compatible
+                // header) stores the arena size at bytes 6..10 and the
+                // uncompressed size at 10..14; PPMd8's container keeps
+                // the uncompressed size at 6..10.
+                if variant == 7 {
+                    if data.len() < 14 {
+                        return Err("ppmd7 container too short".to_string());
+                    }
+                    let expected =
+                        u32::from_le_bytes([data[10], data[11], data[12], data[13]]) as usize;
+                    omnizip::ppmd::ppmd7::codec::decompress_with_budget(data, expected, mem)
+                        .map_err(|e| e.to_string())
+                } else {
+                    if data.len() < 10 {
+                        return Err("ppmd8 container too short".to_string());
+                    }
+                    let expected =
+                        u32::from_le_bytes([data[6], data[7], data[8], data[9]]) as usize;
+                    omnizip::ppmd::ppmd8::codec::decompress_with_budget(data, expected, mem)
+                        .map_err(|e| e.to_string())
                 }
             }
             other => Err(format!(
@@ -3631,6 +3636,36 @@ mod tests {
         // Param-carrying PPMd names (order + mem bytes in the name).
         roundtrip("ppmd7:o6:m16777216", 0, &sample(20_000));
         roundtrip("ppmd8:o6:m16777216", 0, &sample(20_000));
+    }
+
+    /// The Ruby tier decodes with UNKNOWN_LENGTH (usize::MAX): the ffi
+    /// must read the size from the container's own header. Regression:
+    /// the PPMd7 header (magic + order + arena size u32 + size u32)
+    /// carries the size at bytes 10..14, not 6..10 (which holds the
+    /// arena size since #932).
+    #[test]
+    fn ppmd_unknown_length_roundtrip() {
+        for name in ["ppmd7:o6:m16777216", "ppmd8:o6:m16777216"] {
+            let cname = CString::new(name).unwrap();
+            let data = sample(4096);
+            let mut out_len = 0_usize;
+            let ptr = unsafe {
+                ozip_compress(cname.as_ptr(), data.as_ptr(), data.len(), 0, &mut out_len)
+            };
+            assert!(!ptr.is_null(), "{name} compress failed");
+            let mut dec_len = 0_usize;
+            let dec =
+                unsafe { ozip_decompress(cname.as_ptr(), ptr, out_len, usize::MAX, &mut dec_len) };
+            assert!(
+                !dec.is_null(),
+                "{name} unknown-length decompress failed: {}",
+                unsafe { std::ffi::CStr::from_ptr(ozip_last_error()).to_string_lossy() }
+            );
+            let restored = unsafe { std::slice::from_raw_parts(dec, dec_len) };
+            assert_eq!(restored, data.as_slice(), "{name} roundtrip");
+            unsafe { ozip_free(ptr, out_len) };
+            unsafe { ozip_free(dec, dec_len) };
+        }
     }
 
     #[test]
