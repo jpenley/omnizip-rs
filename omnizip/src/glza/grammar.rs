@@ -1,20 +1,42 @@
 //! Grammar construction.
 //!
-//! Builds a context-free grammar over the input: repeatedly finds the most
-//! frequent repeated substring (via the suffix array + LCP array), promotes
-//! it to a non-terminal rule, and replaces every non-overlapping occurrence
-//! with a reference to that rule.
+//! Builds a context-free grammar over the input: repeatedly finds high-gain
+//! repeated substrings (via a suffix array + LCP array over the working
+//! symbol sequence), promotes them to non-terminal rules, and replaces every
+//! non-overlapping occurrence with a reference to that rule.
 //!
-//! ## Algorithm
+//! ## Algorithm (batched extraction — omnizip-rs #901)
 //!
-//! 1. Build the suffix array + LCP array of the current working sequence.
-//! 2. Walk the LCP array to find the substring `[pos..pos+len]` that
-//!    maximises compression gain (defined as `(occurrences - 1) * (len - 1)`,
-//!    which is the number of bytes saved by extracting it to a rule minus
-//!    the cost of the rule definition).
-//! 3. Promote that substring to a new rule, replace every non-overlapping
-//!    occurrence with a `Symbol::Rule(id)` reference.
-//! 4. Repeat until no candidate improves compression.
+//! One pass:
+//!
+//! 1. Build the suffix array of the working sequence (`O(n log n)`
+//!    Manber-Myers doubling over symbol codes) and its LCP array (Kasai,
+//!    `O(n)`).
+//! 2. A monotonic stack turns the LCP array into the per-index run bounds
+//!    (`prev_less` / `next_less`), then the scan walks LCP positions left
+//!    to right, taking the maximal run of entries `>= lcp[i]` at each
+//!    visited position and skipping past it — the same candidate shape
+//!    the original greedy extractor saw, now in `O(n)` instead of a
+//!    quadratic run re-extension.
+//! 3. Candidates are ordered by `(gain desc, symbol length desc, start
+//!    asc)`, a total order.
+//! 4. The batch takes the top candidate plus every further candidate whose
+//!    gain is at least half of it (up to [`RULES_PER_PASS`]), evaluated in
+//!    that order against a covered-position map: a candidate's live
+//!    occurrences are its suffix-array occurrences that neither overlap
+//!    each other (leftmost-first) nor positions already claimed by an
+//!    earlier rule of the batch. A candidate joins the batch when its
+//!    live gain `(len - 1) * (live occurrences - 1)` still clears the
+//!    same half-of-best threshold.
+//! 5. After the batch the working sequence is rebuilt in one pass. When
+//!    the pass promoted nothing and the candidate list is tiny (<= 8),
+//!    the best live candidate is taken anyway so self-overlapping repeats
+//!    (all-zero blocks, periodic data) keep collapsing.
+//!
+//! The build stops when the best candidate's gain falls below
+//! [`MIN_GAIN`]: rules below that no longer pay for their definition and
+//! symbol-alphabet cost. Batching keeps the number of suffix-array
+//! rebuilds at the number of batches rather than the number of rules.
 //!
 //! ## Correctness
 //!
@@ -24,9 +46,10 @@
 //!
 //! ## Determinism
 //!
-//! When multiple candidates tie on gain, ties are broken by (length desc,
-//! then first occurrence asc, then byte content asc) — a total order that
-//! makes the output byte-identical for identical inputs.
+//! The suffix array and LCP array are deterministic, the candidate order is
+//! a total order, replacement chooses the leftmost non-overlapping
+//! occurrences, and the working sequence is rebuilt in one deterministic
+//! scan, so identical inputs produce identical grammars.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -35,7 +58,7 @@
     clippy::cast_lossless
 )]
 
-use crate::glza::suffix_array::{build_lcp_array, build_suffix_array};
+use crate::glza::suffix_array::{build_lcp_array_symbols, build_suffix_array_symbols};
 
 /// One symbol in a grammar production: either a literal byte (0x00–0xFF)
 /// or a reference to rule `N` (rule index `N`, 0-based).
@@ -45,6 +68,19 @@ pub enum Symbol {
     Byte(u8),
     /// A reference to rule at index `n` in `Grammar::rules`.
     Rule(u16),
+}
+
+impl Symbol {
+    /// Dense ordering code: bytes `0..=255`, then rule references by id.
+    /// Injective, so code equality is symbol equality.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn code(self) -> u32 {
+        match self {
+            Symbol::Byte(b) => b as u32,
+            Symbol::Rule(n) => 256 + n as u32,
+        }
+    }
 }
 
 /// A context-free grammar produced by [`Grammar::build`].
@@ -67,9 +103,43 @@ const MIN_RULE_LEN: usize = 4;
 /// Minimum number of occurrences for a substring to be worth extracting.
 const MIN_OCCURRENCES: u32 = 2;
 
+/// Maximum number of rules promoted in one pass (one suffix-array build).
+const RULES_PER_PASS: usize = 256;
+
+/// A candidate joins the batch only when its live gain is at least
+/// `best_gain / GAIN_DIVISOR`.
+const GAIN_DIVISOR: u64 = 2;
+
+/// Stop extracting once the best candidate's gain is below this: its
+/// rule definition and extra alphabet symbol cost more than it saves.
+const MIN_GAIN: u64 = 16;
+
+/// Candidate cap for the best-live fallback scan in a pass.
+const FALLBACK_SCAN: usize = 256;
+
+/// A pass whose candidate list has at most this many entries may fall
+/// back to its best live candidate when nothing clears the threshold.
+const FALLBACK_CANDIDATES: usize = 8;
+
+/// Hard cap on rule count — the wire format uses u16 rule ids.
+const MAX_RULES: usize = u16::MAX as usize;
+
+/// One extraction candidate found in a pass.
+struct Candidate {
+    /// Estimated bytes saved: `(len - 1) * (occurrences - 1)`.
+    gain: u64,
+    /// Pattern length in symbols.
+    len: usize,
+    /// Pattern start in the working sequence at the time of the scan.
+    start: usize,
+    /// Occurrence suffixes are `sa[occ_lo..occ_hi]`.
+    occ_lo: u32,
+    occ_hi: u32,
+}
+
 impl Grammar {
     /// Build a grammar from `data` by repeatedly extracting the
-    /// highest-gain repeated substring.
+    /// highest-gain repeated substrings.
     ///
     /// The grammar is guaranteed acyclic and deterministic.
     #[must_use]
@@ -78,24 +148,114 @@ impl Grammar {
         let mut working: Vec<Symbol> = data.iter().map(|&b| Symbol::Byte(b)).collect();
         let mut rules: Vec<Vec<Symbol>> = Vec::new();
 
-        loop {
-            let candidate = find_best_substring(&working);
-            let Some((pattern, _gain)) = candidate else {
+        while rules.len() < MAX_RULES {
+            let (candidates, sa) = find_candidates(&working);
+            let Some(top) = candidates.first() else {
                 break;
             };
-            if rules.len() >= u16::MAX as usize {
-                // Hard cap on rule count — the wire format uses u16.
+            let top_gain = top.gain;
+            if top_gain < MIN_GAIN {
                 break;
             }
+            let threshold = (top_gain / GAIN_DIVISOR).max(1);
+            let snapshot = std::mem::take(&mut working);
+            let n = snapshot.len();
+            // Per-position replacement map: `repl_rule[p] = rid + 1` marks
+            // the start of an accepted occurrence of rule `rid` spanning
+            // `repl_len[p]` symbols; `covered` marks every claimed symbol.
+            let mut covered = vec![0u8; n];
+            let mut repl_rule = vec![0u16; n];
+            let mut repl_len = vec![0u16; n];
+            let mut pos_buf: Vec<u32> = Vec::new();
+            let mut live: Vec<u32> = Vec::new();
+            let mut added = 0usize;
+            let mut best_live: Option<(u64, usize)> = None;
+            let mut best_live_pos: Vec<u32> = Vec::new();
 
-            // Promote the pattern to a new rule.
-            let rule_id = rules.len() as u16;
-            rules.push(pattern.clone());
-
-            // Replace every non-overlapping occurrence of `pattern` in
-            // `working` with `Symbol::Rule(rule_id)`. Leftmost-first scan
-            // ensures deterministic placement.
-            replace_all(&mut working, &pattern, Symbol::Rule(rule_id));
+            for (ci, cand) in candidates.iter().enumerate() {
+                if rules.len() >= MAX_RULES || added >= RULES_PER_PASS {
+                    break;
+                }
+                if added > 0 && cand.gain < threshold {
+                    break;
+                }
+                if added == 0 && ci >= FALLBACK_SCAN && best_live.is_some() {
+                    break;
+                }
+                pos_buf.clear();
+                pos_buf.extend_from_slice(&sa[cand.occ_lo as usize..cand.occ_hi as usize]);
+                pos_buf.sort_unstable();
+                pos_buf.dedup();
+                live.clear();
+                let mut end = 0usize;
+                for &p in &pos_buf {
+                    let p = p as usize;
+                    // Leftmost non-overlapping, and clear of earlier rules.
+                    if p < end || p + cand.len > n {
+                        continue;
+                    }
+                    if covered[p..p + cand.len].iter().any(|&c| c != 0) {
+                        continue;
+                    }
+                    live.push(p as u32);
+                    end = p + cand.len;
+                }
+                if live.len() < MIN_OCCURRENCES as usize {
+                    continue;
+                }
+                let live_gain = (cand.len as u64 - 1) * (live.len() as u64 - 1);
+                if live_gain >= threshold {
+                    let rid = rules.len() as u16;
+                    for &p in &live {
+                        let p = p as usize;
+                        repl_rule[p] = rid + 1;
+                        repl_len[p] = cand.len as u16;
+                        for c in &mut covered[p..p + cand.len] {
+                            *c = 1;
+                        }
+                    }
+                    rules.push(snapshot[cand.start..cand.start + cand.len].to_vec());
+                    added += 1;
+                } else if best_live.map_or(true, |(g, _)| live_gain > g) {
+                    best_live = Some((live_gain, ci));
+                    best_live_pos.clear();
+                    best_live_pos.extend_from_slice(&live);
+                }
+            }
+            if added == 0 && candidates.len() <= FALLBACK_CANDIDATES {
+                // Self-overlapping repeats (all-zero blocks, periodic data)
+                // can leave the whole candidate list below the snapshot
+                // threshold; the list is tiny then and the best live
+                // candidate is still worth a rule.
+                if let Some((_, ci)) = best_live {
+                    let cand = &candidates[ci];
+                    let rid = rules.len() as u16;
+                    for &p in &best_live_pos {
+                        let p = p as usize;
+                        repl_rule[p] = rid + 1;
+                        repl_len[p] = cand.len as u16;
+                    }
+                    rules.push(snapshot[cand.start..cand.start + cand.len].to_vec());
+                    added = 1;
+                }
+            }
+            if added == 0 {
+                working = snapshot;
+                break;
+            }
+            let mut new_seq: Vec<Symbol> = Vec::with_capacity(n);
+            let mut i = 0usize;
+            while i < n {
+                let r = repl_rule[i];
+                if r != 0 {
+                    new_seq.push(Symbol::Rule(r - 1));
+                    i += repl_len[i] as usize;
+                } else {
+                    new_seq.push(snapshot[i]);
+                    i += 1;
+                }
+            }
+            working = new_seq;
         }
 
         Self {
@@ -111,180 +271,78 @@ impl Grammar {
     }
 }
 
-/// Find the highest-gain repeated substring in `seq`.
+/// Find the highest-gain repeated substrings of `seq`, ordered by
+/// `(gain desc, len desc, start asc)`.
 ///
-/// Returns `Some((pattern, gain))` where `pattern` is the substring as a
-/// `Vec<Symbol>` and `gain` is the estimated byte savings. Returns `None`
-/// if no substring meets the `MIN_RULE_LEN` / `MIN_OCCURRENCES` thresholds.
-fn find_best_substring(seq: &[Symbol]) -> Option<(Vec<Symbol>, u32)> {
+/// For every LCP position `i` with `L = lcp[i] >= MIN_RULE_LEN`, a monotonic
+/// stack gives `prev_less[i]` (nearest LCP entry left of `i` strictly below
+/// `L`, or 0) and `next_less[i]` (nearest right of `i`, or `n`). The
+/// suffixes sharing that prefix are `sa[prev_less[i]] ..= sa[next_less[i]-1]`
+/// — `next_less[i] - prev_less[i]` of them — and the pattern starts at
+/// `sa[prev_less[i]]`.
+fn find_candidates(seq: &[Symbol]) -> (Vec<Candidate>, Vec<u32>) {
     if seq.len() < MIN_RULE_LEN * 2 {
-        return None;
+        return (Vec::new(), Vec::new());
     }
 
-    // Materialise the byte image of the working sequence so we can run a
-    // suffix-array sort over it. We need a stable byte image; this means
-    // rule-references must be encodable as bytes. For the grammar-extraction
-    // search to be correct, two equal runs of symbols must produce two
-    // equal runs of bytes. We achieve this by mapping each `Symbol::Rule(n)`
-    // to a deterministic 2-byte image (high byte set so it cannot collide
-    // with a literal byte, which is always <= 0xFF).
-    //
-    // Important: this byte image is ONLY used for substring search. It is
-    // not the wire format. Equality in the byte image implies equality of
-    // the underlying symbol sequence, and vice versa.
-    let image = symbol_image(seq);
-
-    let sa = build_suffix_array(&image);
-    let lcp = build_lcp_array(&image, &sa);
-
-    // Map every image boundary position back to its symbol index once
-    // per pass, so candidate alignment checks are O(1) rather than an
-    // O(n) scan from the start of the sequence.
-    let mut boundary_at = vec![u32::MAX; image.len() + 1];
-    {
-        let mut pos = 0usize;
-        boundary_at[0] = 0;
-        for (idx, s) in seq.iter().enumerate() {
-            pos += symbol_img_len(*s);
-            boundary_at[pos] = idx as u32 + 1;
-        }
-    }
-
-    // Walk LCP array. For each run of equal-LCP entries, the number of
-    // distinct suffixes sharing a prefix of length >= L is the run length.
-    // We look for the best candidate.
-    //
-    // For each index `i` in the LCP array, the longest common prefix
-    // between sa[i-1] and sa[i] has length lcp[i]. A substring of length L
-    // starting at position sa[i] appears at least twice (with the suffix at
-    // sa[i-1]) provided L <= lcp[i].
-    //
-    // We find, for each distinct starting position, the maximum run of LCP
-    // entries >= some L, which gives the occurrence count. To keep this
-    // O(n) per pass, we use a monotonic-stack-free sliding approach: for
-    // each LCP value, count how many consecutive entries are >= L.
-    //
-    // Simpler & robust: for each suffix-array index `i` (1..n), consider
-    // the prefix of length L = lcp[i]. Extend left and right while
-    // lcp[j] >= L; the count is (right - left + 1). Gain for this
-    // candidate is (count) * (L - 1) [bytes saved by collapsing to a
-    // single rule reference] minus L [cost of the rule definition].
-    //
-    // We sweep all `i` and keep the best.
-
+    let sa = build_suffix_array_symbols(seq);
+    let lcp = build_lcp_array_symbols(seq, &sa);
     let n = sa.len();
-    let mut best: Option<(Vec<Symbol>, u32)> = None;
-    let mut best_gain: u32 = 0;
 
-    let mut i = 1;
+    // prev_less[i]: nearest LCP index left of i with a strictly smaller
+    // value (or 0); next_less[i]: nearest right one (or n).
+    let mut prev_less = vec![0usize; n];
+    let mut next_less = vec![n; n];
+    let mut stack: Vec<usize> = Vec::new();
+    for i in 1..n {
+        while let Some(&top) = stack.last() {
+            if lcp[top] >= lcp[i] {
+                stack.pop();
+                next_less[top] = i;
+            } else {
+                break;
+            }
+        }
+        prev_less[i] = stack.last().copied().unwrap_or(0);
+        stack.push(i);
+    }
+
+    // Visit LCP positions left to right: take the maximal run of entries
+    // >= lcp[i] at each visited position, then skip past the run. The
+    // suffixes sharing that prefix are `sa[prev_less[i]..next_less[i]]`
+    // and the pattern starts at `sa[prev_less[i]]`.
+    let mut out: Vec<Candidate> = Vec::new();
+    let mut i = 1usize;
     while i < n {
-        let l = lcp[i] as usize;
-        if l < MIN_RULE_LEN {
+        let len = lcp[i] as usize;
+        if len < MIN_RULE_LEN {
             i += 1;
             continue;
         }
-        // Extend the run of lcp >= l.
-        let mut left = i;
-        while left > 1 && lcp[left - 1] >= l as u32 {
-            left -= 1;
-        }
-        let mut right = i;
-        while right + 1 < n && lcp[right + 1] >= l as u32 {
-            right += 1;
-        }
-        // Occurrences = (right - left + 1) suffixes share a prefix of length
-        // at least `l`. But to be precise we need the count of positions
-        // that begin with this prefix: that is (right - left + 2), because
-        // `left-1` also shares the prefix with `left`.
-        let count = (right - left + 2) as u32;
-        let pattern_start = sa[left - 1] as usize;
-        let pattern_len = l;
-
-        // Make sure we are not extending across a rule-image boundary in a
-        // way that splits a Rule symbol (a rule is encoded as 3 bytes).
-        // For correctness of replacement, the pattern must begin and end on
-        // symbol boundaries.
-        let start_token = boundary_at.get(pattern_start).copied().unwrap_or(u32::MAX);
-        let end_pos = pattern_start + pattern_len;
-        let end_token = boundary_at.get(end_pos).copied().unwrap_or(u32::MAX);
-        if start_token != u32::MAX && end_token != u32::MAX && end_token > start_token {
-            let sym_start = start_token as usize;
-            let sym_len = (end_token - start_token) as usize;
-            let sym_count = sym_len;
-            if sym_count >= MIN_RULE_LEN && count >= MIN_OCCURRENCES {
-                let gain = sym_count
-                    .saturating_sub(1)
-                    .saturating_mul(count.saturating_sub(1) as usize)
-                    as u32;
-                if gain > best_gain {
-                    let pattern: Vec<Symbol> = seq[sym_start..sym_start + sym_len].to_vec();
-                    // Tie-break check is implicit: first-found wins, and the
-                    // suffix array is sorted, so equal-gain candidates are
-                    // visited in lexicographic order.
-                    best_gain = gain;
-                    best = Some((pattern, gain));
-                }
+        let count = next_less[i] - prev_less[i];
+        let start = sa[prev_less[i]] as usize;
+        if count >= MIN_OCCURRENCES as usize {
+            let gain = (len - 1) as u64 * (count - 1) as u64;
+            if gain > 0 {
+                out.push(Candidate {
+                    gain,
+                    len,
+                    start,
+                    occ_lo: prev_less[i] as u32,
+                    occ_hi: next_less[i] as u32,
+                });
             }
         }
-
-        i = right + 1;
+        i = next_less[i];
     }
 
-    best
-}
-
-/// Produce a deterministic byte image of a symbol sequence such that
-/// `image(a) == image(b)` iff `a == b` (as symbol sequences).
-///
-/// - `Symbol::Byte(b)` -> `[b]` (1 byte).
-/// - `Symbol::Rule(n)` -> `[0x01, high_byte, low_byte]` (3 bytes, marker
-///   0x01 chosen because literal bytes 0x00–0xFF already occupy the 1-byte
-///   space and we need a discriminator). Actually since literals are a full
-///   byte we use a 3-byte tag `[0xFE, hi, lo]` so the image length per
-///   symbol is unambiguous and rule images never collide with byte images.
-fn symbol_image(seq: &[Symbol]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(seq.len() * 2);
-    for s in seq {
-        match s {
-            Symbol::Byte(b) => {
-                out.push(*b);
-            }
-            Symbol::Rule(n) => {
-                out.push(0xFE);
-                out.push((n >> 8) as u8);
-                out.push((n & 0xFF) as u8);
-            }
-        }
-    }
-    out
-}
-
-/// Length of the byte image of a single symbol.
-fn symbol_img_len(s: Symbol) -> usize {
-    match s {
-        Symbol::Byte(_) => 1,
-        Symbol::Rule(_) => 3,
-    }
-}
-
-/// Replace every non-overlapping occurrence of `pattern` in `seq` with
-/// `replacement`. Mutates `seq` in place (returns a new `Vec`).
-fn replace_all(seq: &mut Vec<Symbol>, pattern: &[Symbol], replacement: Symbol) {
-    if pattern.is_empty() || seq.len() < pattern.len() {
-        return;
-    }
-    let mut out: Vec<Symbol> = Vec::with_capacity(seq.len());
-    let mut i = 0;
-    while i < seq.len() {
-        if i + pattern.len() <= seq.len() && seq[i..i + pattern.len()] == *pattern {
-            out.push(replacement);
-            i += pattern.len();
-        } else {
-            out.push(seq[i]);
-            i += 1;
-        }
-    }
-    *seq = out;
+    out.sort_unstable_by(|a, b| {
+        b.gain
+            .cmp(&a.gain)
+            .then(b.len.cmp(&a.len))
+            .then(a.start.cmp(&b.start))
+    });
+    (out, sa)
 }
 
 #[cfg(test)]
@@ -354,5 +412,35 @@ mod tests {
         let b = Grammar::build(&data);
         assert_eq!(a.start_rule, b.start_rule);
         assert_eq!(a.rules, b.rules);
+    }
+
+    #[test]
+    fn periodic_and_random_inputs_stay_acyclic() {
+        let periodic: Vec<u8> = b"abcabcabd".iter().cycle().take(4_000).copied().collect();
+        let mut random = Vec::with_capacity(4_000);
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..4_000 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            random.push((s >> 33) as u8);
+        }
+        for data in [periodic, random] {
+            let g = Grammar::build(&data);
+            let h = Grammar::build(&data);
+            assert_acyclic(&g);
+            assert_eq!(g.start_rule, h.start_rule);
+            assert_eq!(g.rules, h.rules);
+        }
+    }
+
+    #[test]
+    fn pathological_zero_block_is_bounded() {
+        // 32 KiB of one byte: the previous per-entry run extension was
+        // quadratic here. A batched pass must collapse it in a handful of
+        // passes (tiny grammar, few rules).
+        let data = vec![0u8; 32 * 1024];
+        let g = Grammar::build(&data);
+        assert!(g.rules.len() < 64, "rules: {}", g.rules.len());
+        assert!(g.start_rule.len() < 256, "start: {}", g.start_rule.len());
+        assert_acyclic(&g);
     }
 }

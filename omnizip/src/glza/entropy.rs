@@ -106,149 +106,22 @@ pub fn symbol_frequencies(grammar: &Grammar) -> Vec<u64> {
     freq
 }
 
-/// A package-merge list node: total weight and a sparse per-symbol count.
-#[derive(Clone)]
-struct PmNode {
-    weight: u64,
-    counts: Vec<(usize, u32)>, // (symbol_index, count)
-}
-
 /// Compute canonical Huffman code lengths (length-limited to
 /// [`MAX_CODE_LENGTH`]) for the given symbol frequencies.
 ///
 /// Returns a `Vec<u8>` of length `freq.len()` where `0` means "symbol
 /// unused" and `1..=MAX_CODE_LENGTH` is the assigned code length.
-///
-/// Uses the package-merge algorithm with a hard length cap of
-/// `MAX_CODE_LENGTH`, which is optimal for the given cap.
+/// Delegates to the shared package-merge builder in `codecs::huffman`
+/// (optimal under the length cap; omnizip-rs #901 replaced the previous
+/// per-node sparse-count package-merge, which was both slow and could
+/// drop symbols on large alphabets).
 #[must_use]
 pub fn code_lengths(freq: &[u64]) -> Vec<u8> {
-    let n = freq.len();
-    let mut lengths = vec![0u8; n];
-
-    // Collect non-zero symbols (index, weight). Symbols with weight 0 get
-    // length 0 (unused).
-    let mut items: Vec<(u64, usize)> = freq
+    let capped: Vec<u32> = freq
         .iter()
-        .enumerate()
-        .filter(|&(_, &f)| f > 0)
-        .map(|(i, &f)| (f, i))
+        .map(|&f| u32::try_from(f).unwrap_or(u32::MAX))
         .collect();
-
-    if items.is_empty() {
-        return lengths;
-    }
-    if items.len() == 1 {
-        // Single-symbol alphabet: give it length 1 so the stream is
-        // well-defined (each occurrence emits one bit).
-        lengths[items[0].1] = 1;
-        return lengths;
-    }
-
-    // Package-merge with length limit L = MAX_CODE_LENGTH.
-    //
-    // We want, for each symbol, the number of "lists" it participates in
-    // across the L passes — that count is its code length.
-    //
-    // Standard formulation: start with `items` sorted by weight; each pass
-    // "merges" pairs of items from the current list with the original list.
-    // After L passes, the count of appearances of each original symbol is
-    // its optimal length-limited code length.
-    //
-    // Each item carries: weight (u64) and a list of original-symbol indices
-    // it represents. To bound memory, we only track symbol counts.
-
-    items.sort_by_key(|(w, _)| *w);
-
-    // Each "node" in the package-merge list holds a total weight and a
-    // sparse count of how many times each symbol index appears within it.
-    // Since symbols can be many (up to ~65k), we use a HashMap-free
-    // representation: a small Vec of (idx, count) pairs. Most nodes touch
-    // very few symbols.
-
-    // Originals: one PmNode per non-zero symbol.
-    let originals: Vec<PmNode> = items
-        .iter()
-        .map(|(w, i)| PmNode {
-            weight: *w,
-            counts: vec![(*i, 1)],
-        })
-        .collect();
-
-    // current list, sorted by weight ascending.
-    let mut current: Vec<PmNode> = originals.clone();
-
-    let mut sym_counts: Vec<u32> = vec![0; n];
-
-    // We need (2 * (num_symbols - 1)) items selected across the L passes.
-    // For L = MAX_CODE_LENGTH, run L passes.
-    for _pass in 0..MAX_CODE_LENGTH {
-        if current.len() < 2 {
-            break;
-        }
-        // Pair adjacent items, summing their weights and concatenating counts.
-        let mut packaged: Vec<PmNode> = Vec::with_capacity(current.len() / 2);
-        let mut i = 0;
-        while i + 1 < current.len() {
-            let a = &current[i];
-            let b = &current[i + 1];
-            let weight = a.weight + b.weight;
-            let mut counts = a.counts.clone();
-            for &(idx, c) in &b.counts {
-                if let Some(pos) = counts.iter().position(|(x, _)| *x == idx) {
-                    counts[pos].1 += c;
-                } else {
-                    counts.push((idx, c));
-                }
-            }
-            packaged.push(PmNode { weight, counts });
-            i += 2;
-        }
-        // Merge packaged with originals (both sorted by weight), keeping the
-        // lowest-weight (2n - 2) items. Standard package-merge keeps the
-        // cheapest items up to a budget of 2*(k-1) after L passes, but to
-        // keep memory bounded and behaviour identical across runs we use a
-        // stable sort by weight and keep the first items.
-        let mut merged: Vec<PmNode> = Vec::with_capacity(packaged.len() + originals.len());
-        // Both lists are already sorted by weight; do a stable merge.
-        let mut pi = 0;
-        let mut oi = 0;
-        while pi < packaged.len() && oi < originals.len() {
-            if packaged[pi].weight <= originals[oi].weight {
-                merged.push(packaged[pi].clone());
-                pi += 1;
-            } else {
-                merged.push(originals[oi].clone());
-                oi += 1;
-            }
-        }
-        while pi < packaged.len() {
-            merged.push(packaged[pi].clone());
-            pi += 1;
-        }
-        while oi < originals.len() {
-            merged.push(originals[oi].clone());
-            oi += 1;
-        }
-        current = merged;
-    }
-
-    // Take the first 2*(k-1) items from current; count symbol appearances.
-    let k = items.len();
-    let budget = 2 * (k.saturating_sub(1));
-    for node in current.iter().take(budget) {
-        for &(idx, c) in &node.counts {
-            sym_counts[idx] += c;
-        }
-    }
-
-    for (i, &c) in sym_counts.iter().enumerate() {
-        // Clamp: code lengths should already be <= MAX_CODE_LENGTH for a
-        // correct package-merge, but clamp defensively.
-        lengths[i] = c.min(u32::from(MAX_CODE_LENGTH)) as u8;
-    }
-
-    lengths
+    crate::codecs::huffman::HuffmanLengths::build(&capped, MAX_CODE_LENGTH).lengths
 }
 
 /// Build the canonical Huffman code for each symbol given its code length.
