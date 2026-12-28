@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Warm-start preset-dictionary LZMA2/xz + max-ratio walk speedups by @[object]
+
 ### Added
 
 - Warm-start (preset dictionary) LZMA / LZMA2 / XZ compression ([#902](https://github.com/omnizip/omnizip-rs/issues/902)): `encode_lzma2_stream_with_prefix` / `decode_lzma2_stream_with_prefix`, `xz_compress_with_options_and_prefix` / `xz_decompress_with_prefix`, and the level API `LzmaCodec::compress_with_prefix` / `decompress_with_prefix` (`capabilities().has_static_dictionary` is now `true`). Match-finder API: `HashChainMatchFinder::new_seeded` / `Bt4MatchFinder::new_seeded` build primed finders from a prefix without re-hashing. The semantics follow liblzma's `preset_dict`: only the last `dict_size` prefix bytes are used, positions count from the start of that tail, and the first chunk is a reset-level-2 chunk (no dictionary reset). `.xz` has no marker for a preset dictionary, so warmed streams decode with the same prefix through `xz_decompress_with_prefix`; cold streams stay standard `xz -d`-compatible. Verified against liblzma 5.8.4 raw LZMA2 both directions; see `docs/lzma-warm-start.md`.
