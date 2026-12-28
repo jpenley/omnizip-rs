@@ -450,7 +450,11 @@ mod tests {
             let v2 = compress_with_version(&input, encode::VERSION_HUFFMAN).expect("v2 compress");
             let out = compress(&input).expect("compress");
             let expected = v1.len().min(v2.len());
-            assert_eq!(out.len(), expected, "compress must keep the smaller encoding");
+            assert_eq!(
+                out.len(),
+                expected,
+                "compress must keep the smaller encoding"
+            );
             assert_eq!(decompress(&out).expect("decompress"), input);
         }
     }
