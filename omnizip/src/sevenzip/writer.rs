@@ -20,11 +20,17 @@ pub enum SevenZipMethod {
     Deflate,
     Bzip2,
     Lzma2,
+    /// 7-Zip PPMd (Ppmd7z stream, order 6, 16 MiB arena).
+    Ppmd,
 }
 
 /// 7zAES parameters for the deterministic writer (no salt, zero IV,
 /// 2^19 KDF rounds — the 7-Zip default cycles power).
 const AES_CYCLES_POWER: u8 = 19;
+
+/// PPMd coder parameters of the 7z writer: order 6, 16 MiB arena.
+const PPMD_ORDER: u32 = 6;
+const PPMD_MEM_SIZE: u32 = 1 << 24;
 
 impl SevenZipMethod {
     #[must_use]
@@ -34,6 +40,7 @@ impl SevenZipMethod {
             Self::Deflate => method::DEFLATE,
             Self::Bzip2 => method::BZIP2,
             Self::Lzma2 => method::LZMA2,
+            Self::Ppmd => method::PPMD,
         }
     }
 
@@ -55,6 +62,16 @@ impl SevenZipMethod {
                 .map_err(|e| ArchiveError::InvalidArchive(format!("bzip2: {e}"))),
             Self::Lzma2 => crate::lzma::encoder::lzma2::encode_lzma2_stream(data)
                 .map_err(|e| ArchiveError::InvalidArchive(format!("lzma2: {e}"))),
+            Self::Ppmd => {
+                let mut model = crate::ppmd::ppmd7::Ppmd7::new(PPMD_ORDER, PPMD_MEM_SIZE)
+                    .ok_or_else(|| {
+                        ArchiveError::InvalidArchive("7z PPMd: model allocation failed".into())
+                    })?;
+                let mut rc = crate::ppmd::ppmd7::Ppmd7zRangeEnc::new();
+                model.encode(&mut rc, data);
+                rc.flush();
+                Ok(rc.finish())
+            }
         }
     }
 
@@ -64,6 +81,11 @@ impl SevenZipMethod {
         // 16 MiB window: matches the LZMA2 chunk encoder's cap.
         match self {
             Self::Lzma2 => vec![24],
+            Self::Ppmd => {
+                let mut props = vec![PPMD_ORDER as u8];
+                props.extend_from_slice(&PPMD_MEM_SIZE.to_le_bytes());
+                props
+            }
             _ => Vec::new(),
         }
     }

@@ -1,25 +1,23 @@
-//! PPMd7 (PPMdH) — pure-Rust port of omnizip's Ruby PPMd7 reference.
+//! PPMd7 (PPMdH) — the 7-Zip-compatible PPMd7 codec.
 //!
-//! Ported from the Ruby reference at
-//! `omnizip/lib/omnizip/algorithms/ppmd7/`.
+//! The codec stream is the 7-Zip `Ppmd7z` format (the 7z `PPMd` method):
+//! [`ppmdh`] is a port of 7-Zip's public-domain `C/Ppmd7.c`,
+//! `C/Ppmd7Enc.c` and `C/Ppmd7Dec.c` (Igor Pavlov, based on PPMd var. H
+//! (2001) by Dmitry Shkarin, public domain), so for the same order and
+//! arena size the encoder emits the same bytes as 7-Zip and 7-Zip's
+//! decoder reads our streams directly. [`codec`] wraps it in the
+//! `PPMD\0` container and exposes the `Codec` trait.
 //!
-//! PPM (Prediction by Partial Matching) with context exclusion and an
-//! adaptive per-context escape weight.
-//! For each byte: walk context orders from `max_order` down to 0
-//! (via suffix links = trie parents); at each order look up the byte
-//! in the context's symbol table, skipping symbols excluded by a
-//! higher-order escape. On hit, encode the byte's bit-trial slot run.
-//! On miss, encode the escape and drop to the next shorter order.
-//! The order-(-1) fallback emits 8 equiprobable bits.
-//!
-//! See [`model`] for the prediction model and [`codec`] for the
-//! `Codec` trait implementation.
+//! The earlier standalone PPM model (context tree with an adaptive escape
+//! weight, [`model`] / [`context_tree`] and [`PpmModel`]) is kept as a
+//! public API for direct users; the codec no longer uses it.
 
 #![allow(clippy::doc_markdown)]
 
 pub mod codec;
 pub mod context_tree;
 pub mod model;
+pub mod ppmdh;
 
 /// Container magic for PPMd7 streams: `b"PPMD\0"`.
 ///
@@ -33,7 +31,7 @@ pub const PPMD7_CODEC_ID: crate::codecs::CodecId = crate::codecs::CodecId::PPMD7
 /// Errors specific to the PPMd7 codec.
 #[derive(Debug)]
 pub enum Ppmd7Error {
-    /// `max_order` is outside `[1, 16]`.
+    /// `max_order` is outside `[2, 16]`.
     InvalidOrder(u8),
     /// The compressed stream's magic prefix is wrong.
     BadMagic,
@@ -62,6 +60,10 @@ pub use codec::{
     MIN_ORDER,
 };
 pub use model::PpmModel;
+pub use ppmdh::{
+    Ppmd7, Ppmd7zRangeDec, Ppmd7zRangeEnc, PPMD7_MAX_MEM_SIZE, PPMD7_MAX_ORDER, PPMD7_MIN_MEM_SIZE,
+    PPMD7_MIN_ORDER,
+};
 // Re-export the shared binary arithmetic coder so callers that
 // build their own PpmModel pipelines don't need to reach into
 // omnizip::codecs::arith directly.

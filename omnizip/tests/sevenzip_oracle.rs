@@ -163,6 +163,7 @@ fn oracle_reads_solid_and_non_solid() {
         test_archive(SevenZipMethod::Deflate, solid, None);
         test_archive(SevenZipMethod::Bzip2, solid, None);
         test_archive(SevenZipMethod::Lzma2, solid, None);
+        test_archive(SevenZipMethod::Ppmd, solid, None);
     }
 }
 
@@ -269,4 +270,51 @@ fn reads_7zz_written_archives() {
         SevenZipReader::open_with_password(&tmp.path().join("enc.7z"), "wrong").is_err()
             || SevenZipReader::open(&tmp.path().join("enc.7z")).is_err()
     );
+}
+
+#[test]
+fn reads_7zz_ppmd_archives() {
+    if sevenzz().is_none() {
+        eprintln!("skipping: 7zz not found");
+        return;
+    }
+    let tmp = TempDir::new("ppmd");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).expect("mkdir");
+    let text: Vec<u8> = b"the quick brown fox jumps over the lazy dog. ".repeat(200);
+    std::fs::write(src.join("text.txt"), &text).unwrap();
+    std::fs::write(src.join("zeros.bin"), vec![0u8; 4096]).unwrap();
+    std::fs::write(src.join("empty.txt"), b"").unwrap();
+
+    for method in ["-m0=PPMd:o=4", "-m0=PPMd:o=6"] {
+        let archive = format!("ppmd{}.7z", &method[method.len() - 1..]);
+        assert!(
+            run_7zz(
+                tmp.path(),
+                &["a", "-t7z", method, "-mx=9", "-y", &archive, "src"]
+            ),
+            "7zz could not create {archive}"
+        );
+        let mut r = SevenZipReader::open(&tmp.path().join(&archive)).unwrap();
+        let entries = r.entries().unwrap();
+        let idx = entries
+            .iter()
+            .position(|e| e.name == "src/text.txt")
+            .unwrap();
+        assert_eq!(r.read_entry(idx).unwrap(), text, "{archive}: text");
+        let idx = entries
+            .iter()
+            .position(|e| e.name == "src/zeros.bin")
+            .unwrap();
+        assert_eq!(
+            r.read_entry(idx).unwrap(),
+            vec![0u8; 4096],
+            "{archive}: zeros"
+        );
+        let idx = entries
+            .iter()
+            .position(|e| e.name == "src/empty.txt")
+            .unwrap();
+        assert_eq!(r.read_entry(idx).unwrap(), b"", "{archive}: empty");
+    }
 }

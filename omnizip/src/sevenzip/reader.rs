@@ -596,6 +596,31 @@ fn decode_coder(
         }
         method::BZIP2 => crate::bzip2::decompress_framed(&data)
             .map_err(|e| ArchiveError::InvalidArchive(format!("7z BZip2: {e}"))),
+        method::PPMD => {
+            // 7z PPMd coder properties: order (1 byte) + memSize (u32 LE).
+            let props = &coder.properties;
+            if props.len() < 5 {
+                return Err(ArchiveError::InvalidArchive(
+                    "7z PPMd: coder properties must be 5 bytes".into(),
+                ));
+            }
+            let order = u32::from(props[0]);
+            let mem = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
+            let mut model = crate::ppmd::ppmd7::Ppmd7::new(order, mem).ok_or_else(|| {
+                ArchiveError::InvalidArchive(format!(
+                    "7z PPMd: invalid order {order} or memory size {mem}"
+                ))
+            })?;
+            let mut rc = crate::ppmd::ppmd7::Ppmd7zRangeDec::new(&data);
+            if !rc.init() {
+                return Err(ArchiveError::InvalidArchive(
+                    "7z PPMd: bad range-coder header".into(),
+                ));
+            }
+            model
+                .decode(&mut rc, unpack_size)
+                .map_err(|e| ArchiveError::InvalidArchive(format!("7z PPMd: {e}")))
+        }
         method::DEFLATE => {
             // The hint only sizes the first allocation; inflate's
             // expansion cap is unreachable by valid streams, so no

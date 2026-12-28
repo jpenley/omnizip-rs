@@ -1,21 +1,28 @@
-//! PPMd7 codec: wraps the PPMd7 model in a container format and
-//! implements the `Codec` trait.
+//! PPMd7 codec: the 7-Zip-compatible PPMdH model in a container format,
+//! implementing the `Codec` trait.
 //!
 //! ## Container format
 //!
 //! ```text
 //! +--------------------+  5 bytes: b"PPMD\0"
 //! | magic              |
-//! +--------------------+  1 byte:  max_order (1..=16)
+//! +--------------------+  1 byte:  max_order (2..=16)
 //! | max_order          |
+//! +--------------------+  4 bytes LE: arena size in bytes (u32)
+//! | mem_size           |
 //! +--------------------+  4 bytes LE: uncompressed size (u32)
 //! | uncompressed_size  |
-//! +--------------------+  variable: arithmetic-coded bitstream
+//! +--------------------+  variable: 7z-Ppmd7z range-coded bitstream
 //! | bitstream          |
 //! +--------------------+
 //! ```
 //!
-//! The magic distinguishes PPMd7 streams from PPMd8's `b"PPD8\0"`.
+//! The bitstream is the 7-Zip `Ppmd7z` stream (the 7z PPMd method): for
+//! the same order and arena size it is byte-identical to 7-Zip's Ppmd7
+//! encoder, and 7-Zip's `Ppmd7z_DecodeSymbol` decodes it directly (the
+//! magic distinguishes PPMd7 streams from PPMd8's `b"PPD8\0"`). The arena
+//! is sized from the input length the way 7-Zip's Ppmd encoder does it
+//! (see [`mem_size_for`]).
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -28,12 +35,11 @@
 
 use crate::codecs::{Codec, CodecId, CompressionLevel, OmnizipError};
 
-use super::model::PpmModel;
+use super::ppmdh::{Ppmd7, Ppmd7zRangeDec, Ppmd7zRangeEnc, PPMD7_MAX_MEM_SIZE, PPMD7_MIN_MEM_SIZE};
 use super::{Ppmd7Error, PPMD7_CODEC_ID, PPMD7_MAGIC};
-use crate::codecs::arith::{ArithDecoder, ArithEncoder};
 
-/// Minimum context order.
-pub const MIN_ORDER: u8 = 1;
+/// Minimum context order (PPMdH requires at least order 2).
+pub const MIN_ORDER: u8 = 2;
 /// Maximum context order.
 pub const MAX_ORDER: u8 = 16;
 /// Default context order when none specified.
@@ -43,35 +49,53 @@ pub const DEFAULT_ORDER: u8 = 4;
 /// Override with [`compress_with_budget`].
 pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 80 * 1024 * 1024;
 
+/// Header length: magic (5) + order (1) + arena size (4) + size (4).
+const HEADER_LEN: usize = 14;
+
+/// Arena size (bytes) for an input of `input_len` bytes under `budget`:
+/// the 7-Zip `PpmdEncoder` rule — start from the budget, and when a
+/// sixteenth of it exceeds the input, shrink to the smallest power of
+/// two `2^i` (`i` in `16..32`) whose sixteenth covers the input. The
+/// result is clamped to [`PPMD7_MIN_MEM_SIZE`]`..=`[`PPMD7_MAX_MEM_SIZE`]
+/// and rounded down to a multiple of 4.
+#[must_use]
+pub fn mem_size_for(input_len: usize, budget: usize) -> u32 {
+    let max = PPMD7_MAX_MEM_SIZE as usize;
+    let mut mem = budget.clamp(PPMD7_MIN_MEM_SIZE as usize, max);
+    if mem / 16 > input_len {
+        for i in 16..32u32 {
+            let m = 1usize << i;
+            if input_len <= m / 16 {
+                if mem > m {
+                    mem = m;
+                }
+                break;
+            }
+        }
+    }
+    (mem & !3) as u32
+}
+
 /// Compress `input` with the given `max_order`. Returns the container
-/// bytes (magic + order + size + bitstream).
+/// bytes (magic + order + arena size + size + 7z-Ppmd7 stream).
 ///
-/// Uses the default memory budget ([`DEFAULT_MEMORY_BUDGET_BYTES`],
-/// ~80 MB). Call [`compress_with_budget`] to override.
+/// Uses the default memory budget ([`DEFAULT_MEMORY_BUDGET_BYTES`]).
+/// Call [`compress_with_budget`] to override.
 ///
 /// # Errors
 ///
-/// Returns [`Ppmd7Error::InvalidOrder`] if `max_order` is outside `[1, 16]`.
-///
-/// # Memory budget
-///
-/// The model uses a fixed-size context table (~80 MB by default)
-/// plus a sliding-window history of `max_order` bytes. Memory is
-/// **bounded regardless of input size** — a gigabyte input still
-/// uses ~80 MB. Override with [`compress_with_budget`].
+/// Returns [`Ppmd7Error::InvalidOrder`] if `max_order` is outside `[2, 16]`.
 pub fn compress(input: &[u8], max_order: u8) -> Result<Vec<u8>, Ppmd7Error> {
     compress_with_budget(input, max_order, DEFAULT_MEMORY_BUDGET_BYTES)
 }
 
-/// Compress `input` with an explicit memory budget in bytes.
-///
-/// Larger budgets allow more contexts to be tracked, improving the
-/// compression ratio on inputs with many distinct contexts. Smaller
-/// budgets trade ratio for memory.
+/// Compress `input` with an explicit memory budget in bytes. The arena
+/// actually used is recorded in the container header, so any decoder
+/// reproduces it without knowing the budget.
 ///
 /// # Errors
 ///
-/// Returns [`Ppmd7Error::InvalidOrder`] if `max_order` is outside `[1, 16]`.
+/// Returns [`Ppmd7Error::InvalidOrder`] if `max_order` is outside `[2, 16]`.
 pub fn compress_with_budget(
     input: &[u8],
     max_order: u8,
@@ -79,29 +103,22 @@ pub fn compress_with_budget(
 ) -> Result<Vec<u8>, Ppmd7Error> {
     validate_order(max_order)?;
 
-    let mut out = Vec::with_capacity(64);
+    let mem = mem_size_for(input.len(), memory_budget_bytes);
+    let mut model = Ppmd7::new(u32::from(max_order), mem)
+        .ok_or_else(|| Ppmd7Error::Corrupt("cannot allocate the Ppmd7 arena".into()))?;
+
+    let mut out = Vec::with_capacity(HEADER_LEN + input.len() / 2 + 16);
     out.extend_from_slice(PPMD7_MAGIC);
     out.push(max_order);
+    out.extend_from_slice(&mem.to_le_bytes());
     let uncompressed_size =
         u32::try_from(input.len()).map_err(|_| Ppmd7Error::TooLarge(input.len()))?;
     out.extend_from_slice(&uncompressed_size.to_le_bytes());
 
-    if input.is_empty() {
-        return Ok(out);
-    }
-
-    let mut model = PpmModel::with_memory_budget_for_input(
-        usize::from(max_order),
-        memory_budget_bytes,
-        input.len(),
-    );
-    {
-        let mut enc = ArithEncoder::new();
-        for &b in input {
-            model.encode_byte(&mut enc, b);
-        }
-        enc.flush(&mut out);
-    }
+    let mut rc = Ppmd7zRangeEnc::new();
+    model.encode(&mut rc, input);
+    rc.flush();
+    out.extend_from_slice(&rc.finish());
     Ok(out)
 }
 
@@ -118,9 +135,9 @@ pub fn decompress(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, Ppm
     decompress_with_budget(compressed, expected_len, DEFAULT_MEMORY_BUDGET_BYTES)
 }
 
-/// Decompress with an explicit memory budget. The budget must be at
-/// least as large as the one used to compress (otherwise the model
-/// may diverge from the encoder).
+/// Decompress a container. The arena size travels in the header, so the
+/// `memory_budget_bytes` argument is only a compatibility shim and is
+/// ignored.
 ///
 /// # Errors
 ///
@@ -128,17 +145,29 @@ pub fn decompress(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, Ppm
 pub fn decompress_with_budget(
     compressed: &[u8],
     expected_len: usize,
-    memory_budget_bytes: usize,
+    _memory_budget_bytes: usize,
 ) -> Result<Vec<u8>, Ppmd7Error> {
-    if compressed.len() < 10 {
+    if compressed.len() < HEADER_LEN {
         return Err(Ppmd7Error::Corrupt("header too short".into()));
     }
     if &compressed[0..5] != PPMD7_MAGIC {
         return Err(Ppmd7Error::BadMagic);
     }
     let max_order = compressed[5];
+    validate_order(max_order)?;
 
-    let size = u32::from_le_bytes([compressed[6], compressed[7], compressed[8], compressed[9]]);
+    let mem = u32::from_le_bytes([compressed[6], compressed[7], compressed[8], compressed[9]]);
+    if !(PPMD7_MIN_MEM_SIZE..=PPMD7_MAX_MEM_SIZE).contains(&mem) {
+        return Err(Ppmd7Error::Corrupt(format!(
+            "invalid Ppmd7 arena size {mem}"
+        )));
+    }
+    let size = u32::from_le_bytes([
+        compressed[10],
+        compressed[11],
+        compressed[12],
+        compressed[13],
+    ]);
     let size = usize::try_from(size).map_err(|_| Ppmd7Error::Corrupt("size overflow".into()))?;
     if size != expected_len {
         return Err(Ppmd7Error::Corrupt(format!(
@@ -146,25 +175,18 @@ pub fn decompress_with_budget(
         )));
     }
 
-    validate_order(max_order)?;
-
-    let mut out = Vec::with_capacity(size);
-    if size == 0 {
-        return Ok(out);
+    let mut model = Ppmd7::new(u32::from(max_order), mem)
+        .ok_or_else(|| Ppmd7Error::Corrupt("cannot allocate the Ppmd7 arena".into()))?;
+    let mut rc = Ppmd7zRangeDec::new(&compressed[HEADER_LEN..]);
+    if !rc.init() {
+        return Err(Ppmd7Error::Corrupt("bad Ppmd7 range-coder header".into()));
     }
-
-    let bitstream = &compressed[10..];
-    let mut model =
-        PpmModel::with_memory_budget_for_input(usize::from(max_order), memory_budget_bytes, size);
-    let mut dec = ArithDecoder::new(bitstream);
-    for _ in 0..size {
-        out.push(model.decode_byte(&mut dec));
-    }
+    let out = model.decode(&mut rc, size).map_err(Ppmd7Error::Corrupt)?;
     Ok(out)
 }
 
 fn validate_order(max_order: u8) -> Result<(), Ppmd7Error> {
-    if max_order == 0 || max_order > MAX_ORDER {
+    if max_order < MIN_ORDER || max_order > MAX_ORDER {
         Err(Ppmd7Error::InvalidOrder(max_order))
     } else {
         Ok(())
@@ -243,21 +265,16 @@ impl Codec for Ppmd7Codec {
     }
 }
 
-/// Reusable PPMd7 compressor that caches the context-tree allocation
-/// across calls. Mirrors `omnizip::zstd::ZstdCompressor`.
+/// Reusable PPMd7 compressor that caches the Ppmd7 arena across calls.
+/// Mirrors `omnizip::zstd::ZstdCompressor`.
 ///
-/// ## When to use
-///
-/// For batch workloads with many small inputs at the same `max_order`,
-/// `PpmdCompressor` eliminates the per-call context-tree allocation
-/// (which dominates wall-time for inputs < 4 KiB).
-///
-/// Each call resets adaptation via `PpmModel::reset` but reuses the
-/// underlying `Vec`s. Output is byte-identical to
-/// [`Ppmd7Codec::compress`].
+/// Each call restarts the model on the cached arena (`Ppmd7::reset`);
+/// the arena is rebuilt only when the input's arena size class changes.
+/// Output is byte-identical to [`Ppmd7Codec::compress`].
 pub struct PpmdCompressor {
-    model: PpmModel,
+    model: Option<Ppmd7>,
     last_order: u8,
+    mem: u32,
 }
 
 impl Default for PpmdCompressor {
@@ -271,57 +288,60 @@ impl PpmdCompressor {
     /// budget (`DEFAULT_MEMORY_BUDGET_BYTES`).
     #[must_use]
     pub fn new() -> Self {
-        Self::with_order(4)
+        Self::with_order(DEFAULT_ORDER)
     }
 
     /// Construct with a specific `max_order`. Subsequent calls can use
-    /// a different order; the model is rebuilt only on order change.
+    /// a different order — the model restarts at the level's order.
     #[must_use]
     pub fn with_order(max_order: u8) -> Self {
-        let order = usize::from(max_order.clamp(1, 16));
         Self {
-            model: PpmModel::with_memory_budget(order, DEFAULT_MEMORY_BUDGET_BYTES),
-            last_order: max_order,
+            model: None,
+            last_order: max_order.clamp(MIN_ORDER, MAX_ORDER),
+            mem: 0,
         }
     }
 
-    /// Compress `input` with the given level. If the level maps to a
-    /// different `max_order` than the previous call, the model is
-    /// reallocated. Otherwise it's reset and reused.
+    /// Compress `input` with the given level, reusing the cached arena.
     pub fn compress(
         &mut self,
         input: &[u8],
         level: CompressionLevel,
     ) -> Result<Vec<u8>, OmnizipError> {
         let order = Ppmd7Codec::level_to_order(level);
-        if order != self.last_order {
-            self.model =
-                PpmModel::with_memory_budget(usize::from(order), DEFAULT_MEMORY_BUDGET_BYTES);
-            self.last_order = order;
+        let mem = mem_size_for(input.len(), DEFAULT_MEMORY_BUDGET_BYTES);
+        let reuse = matches!(&self.model, Some(_)) && self.mem == mem;
+        if reuse {
+            if let Some(model) = &mut self.model {
+                model.reset(u32::from(order));
+            }
         } else {
-            self.model.reset();
+            self.model = Ppmd7::new(u32::from(order), mem);
+            self.mem = mem;
         }
+        self.last_order = order;
+        let model = self
+            .model
+            .as_mut()
+            .ok_or_else(|| OmnizipError::EncodeFailed {
+                codec: PPMD7_CODEC_ID,
+                reason: "cannot allocate the Ppmd7 arena".into(),
+            })?;
 
-        let mut out = Vec::with_capacity(64);
+        let mut out = Vec::with_capacity(HEADER_LEN + input.len() / 2 + 16);
         out.extend_from_slice(PPMD7_MAGIC);
         out.push(order);
+        out.extend_from_slice(&mem.to_le_bytes());
         let uncompressed_size = u32::try_from(input.len()).map_err(|_| OmnizipError::Corrupt {
             codec: PPMD7_CODEC_ID,
             reason: format!("input len {} overflows u32", input.len()),
         })?;
         out.extend_from_slice(&uncompressed_size.to_le_bytes());
 
-        if input.is_empty() {
-            return Ok(out);
-        }
-
-        {
-            let mut enc = ArithEncoder::new();
-            for &b in input {
-                self.model.encode_byte(&mut enc, b);
-            }
-            enc.flush(&mut out);
-        }
+        let mut rc = Ppmd7zRangeEnc::new();
+        model.encode(&mut rc, input);
+        rc.flush();
+        out.extend_from_slice(&rc.finish());
         Ok(out)
     }
 }
@@ -342,6 +362,34 @@ mod tests {
         assert_eq!(decompressed, input, "round-trip failed at order {order}");
     }
 
+    /// Wire interop pin: the 7-Zip `Ppmd7z` stream for `TEXT` at order 4
+    /// and a 64 KiB arena, as produced by 7-Zip's public-domain
+    /// `C/Ppmd7Enc.c` (`Ppmd7z_Init_RangeEnc` + `Ppmd7z_EncodeSymbols` +
+    /// `Ppmd7z_Flush_RangeEnc`). Our container must carry exactly that
+    /// stream, and our decoder must accept it.
+    #[test]
+    fn matches_the_7zip_reference_stream() {
+        const REF: &str = "0054163bb6bc00c0541692710e586ff4e03c4f0e407b81e77d99bf58b26e386e6a2046c714784a73d902f634f2e7c74f4151f9cbc52a3a1414dc7e30e85e1c4584554bd1ea167a84f81f89f928fa013c850cfaae1e3f360fb9129836331ba1a3392af1ae4db29ca720c3dcd392fbd34dc32e5258b4a3429b59b285c3e8d28c4556376deb320294fe251bac5b67eedc00";
+        let mut expected = Vec::new();
+        expected.extend_from_slice(PPMD7_MAGIC);
+        expected.push(4);
+        expected.extend_from_slice(&65536u32.to_le_bytes());
+        expected.extend_from_slice(&(TEXT.len() as u32).to_le_bytes());
+        for i in 0..REF.len() / 2 {
+            let byte = u8::from_str_radix(&REF[2 * i..2 * i + 2], 16).expect("hex");
+            expected.push(byte);
+        }
+        let compressed = compress(TEXT.as_bytes(), 4).expect("compress");
+        assert_eq!(
+            compressed, expected,
+            "container must carry the 7-Zip Ppmd7z stream byte for byte"
+        );
+        assert_eq!(
+            decompress(&compressed, TEXT.len()).expect("decode"),
+            TEXT.as_bytes()
+        );
+    }
+
     #[test]
     fn round_trip_text_order4() {
         round_trip(TEXT.as_bytes(), 4);
@@ -357,7 +405,8 @@ mod tests {
     #[test]
     fn round_trip_empty() {
         let compressed = compress(b"", 4).expect("compress empty");
-        assert_eq!(compressed.len(), 10);
+        // 14-byte header + the 5-byte flushed range-coder state.
+        assert_eq!(compressed.len(), HEADER_LEN + 5);
         let decompressed = decompress(&compressed, 0).expect("decompress empty");
         assert!(decompressed.is_empty());
     }
@@ -457,8 +506,9 @@ mod tests {
     #[test]
     fn rejects_invalid_order() {
         assert!(compress(b"hi", 0).is_err());
+        assert!(compress(b"hi", 1).is_err());
         assert!(compress(b"hi", 17).is_err());
-        assert!(compress(b"hi", 1).is_ok());
+        assert!(compress(b"hi", 2).is_ok());
         assert!(compress(b"hi", 16).is_ok());
     }
     #[test]
@@ -490,18 +540,18 @@ mod tests {
 
     #[test]
     fn compress_with_budget_scales_the_arena_to_the_input() {
-        // An n-byte input creates at most 2 + n*order nodes, so a large
-        // budget must not allocate more arena than the input can use.
+        // A large budget must not allocate more arena than the input can
+        // use: both budgets land in the same arena size class and emit
+        // identical containers.
         let input: Vec<u8> = TEXT.bytes().cycle().take(64 * 1024).collect();
         let big = compress_with_budget(&input, 8, 256 * 1024 * 1024).expect("compress");
         let default = compress(&input, 8).expect("compress");
         assert_eq!(big, default);
         assert_eq!(decompress(&big, input.len()).expect("decompress"), input);
-
-        // utilisation = next_free(2) / max_nodes: the arena is the
-        // input-scale bound, not the 256 MB budget's node count.
-        let capped = PpmModel::with_memory_budget_for_input(8, 256 * 1024 * 1024, 1024);
-        let expected_cap = 2 + 1024 * 8;
-        assert!((capped.utilisation() - 2.0 / expected_cap as f64).abs() < 1e-12);
+        assert_eq!(mem_size_for(input.len(), 256 * 1024 * 1024), 1 << 20);
+        assert_eq!(mem_size_for(100, 80 * 1024 * 1024), 1 << 16);
+        assert_eq!(mem_size_for(3_000_000, 80 * 1024 * 1024), 1 << 26);
+        // Tiny budgets clamp to the Ppmd7 minimum arena.
+        assert_eq!(mem_size_for(100, 16), PPMD7_MIN_MEM_SIZE);
     }
 }
