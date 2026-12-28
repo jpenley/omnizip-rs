@@ -362,11 +362,40 @@ impl Lzma1Encoder {
     /// (within `dict_size`) — legal for every chunk after a
     /// dictionary-resetting first chunk, and the source of nearly all
     /// of the reference's ratio advantage on repetitive data.
-    #[allow(clippy::similar_names)]
+    #[allow(clippy::similar_names, clippy::too_many_arguments)]
     pub fn encode_lazy_range(
         &mut self,
         input: &[u8],
         mf: &mut crate::lzma::encoder::match_finder::MatchFinder<'_>,
+        start: usize,
+        budget: usize,
+        max_compressed: usize,
+        max_chain_length: u32,
+        nice_match: u32,
+    ) -> (Vec<u8>, usize) {
+        let mut fast = FastParseState::new();
+        self.encode_lazy_range_with_state(
+            input,
+            mf,
+            &mut fast,
+            start,
+            budget,
+            max_compressed,
+            max_chain_length,
+            nice_match,
+        )
+    }
+
+    /// Like [`Self::encode_lazy_range`], but reuses a caller-owned
+    /// [`FastParseState`] so its hash-2/3 side tables persist across
+    /// chunks (a warm-started stream primes them with the preset
+    /// dictionary prefix once and keeps them for the whole stream).
+    #[allow(clippy::similar_names, clippy::too_many_arguments)]
+    pub fn encode_lazy_range_with_state(
+        &mut self,
+        input: &[u8],
+        mf: &mut crate::lzma::encoder::match_finder::MatchFinder<'_>,
+        fast: &mut FastParseState,
         start: usize,
         budget: usize,
         max_compressed: usize,
@@ -381,7 +410,6 @@ impl Lzma1Encoder {
         } else {
             MATCH_LEN_MAX
         };
-        let mut fast = FastParseState::new();
         let mut end = start;
         let mut pos = start;
         let mut stop = false;

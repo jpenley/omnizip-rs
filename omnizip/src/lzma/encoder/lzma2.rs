@@ -31,14 +31,6 @@ pub fn encode_lzma2_stream(input: &[u8]) -> Result<Vec<u8>, LzmaError> {
     encode_lzma2_stream_with_options(input, &LzmaOptions::default())
 }
 
-/// Compress `input` as an LZMA2 stream with explicit LZMA parameters
-/// (lc, lp, pb). The `dict_size` field of `options` is used for
-/// validation only — LZMA2 chunks always use the encoder's internal
-/// dict size, which is fixed by `MAX_CHUNK_UNCOMPRESSED`.
-///
-/// # Errors
-///
-
 /// Emit one LZMA2 chunk for `chunk` (at absolute `offset`), splitting
 /// when the compressed form cannot fit the format's 16-bit compressed
 /// size field.
@@ -65,6 +57,7 @@ fn emit_lzma2_chunk(
     pb: u32,
     use_optimal: bool,
     options: &LzmaOptions,
+    seeded: bool,
 ) -> Result<(), LzmaError> {
     let prev_byte = if offset > 0 { input[offset - 1] } else { 0 };
     let mut encoder =
@@ -103,6 +96,7 @@ fn emit_lzma2_chunk(
                 pb,
                 use_optimal,
                 options,
+                seeded,
             )?;
             emit_lzma2_chunk(
                 &chunk[mid..],
@@ -116,6 +110,7 @@ fn emit_lzma2_chunk(
                 pb,
                 use_optimal,
                 options,
+                seeded,
             )?;
             return Ok(());
         }
@@ -130,7 +125,9 @@ fn emit_lzma2_chunk(
         // then reject the next chunk's cross-boundary match — while
         // our own decoder (no reset concept) round-tripped happily
         // (omnizip#329).
-        let control = if *first_chunk { 0x01 } else { 0x02 };
+        // With a preset dictionary even the first raw chunk must not
+        // reset the dictionary: control 0x02 keeps the seeded prefix.
+        let control = if *first_chunk && !seeded { 0x01 } else { 0x02 };
         out.push(control);
         out.extend_from_slice(&((chunk.len() - 1) as u16).to_be_bytes());
         out.extend_from_slice(chunk);
@@ -165,7 +162,11 @@ fn emit_lzma2_chunk(
     // state per chunk. True model carry (reset_level=0 + decoder
     // also carrying models) is TODO and requires more work.
     let reset_level: u8 = if *first_chunk {
-        3
+        if seeded {
+            2
+        } else {
+            3
+        }
     } else if *props_pending {
         // 2 = state reset + NEW PROPERTIES, dictionary carries — the
         // minimum a conformant decoder accepts after a dict-reset
@@ -190,19 +191,80 @@ fn emit_lzma2_chunk(
     Ok(())
 }
 
+/// Compress `input` as an LZMA2 stream with explicit LZMA parameters
+/// (lc, lp, pb). The `dict_size` field of `options` is used for
+/// validation only — LZMA2 chunks always use the encoder's internal
+/// dict size, which is fixed by `MAX_CHUNK_UNCOMPRESSED`.
+///
+/// # Errors
+///
 /// Returns [`LzmaError::Corrupt`] on parameter validation failure.
 pub fn encode_lzma2_stream_with_options(
     input: &[u8],
     options: &LzmaOptions,
 ) -> Result<Vec<u8>, LzmaError> {
     options.validate()?;
+    encode_lzma2_stream_inner(input, options, 0)
+}
+
+/// Compress `input` as a raw LZMA2 stream warm-started from the preset
+/// dictionary `prefix` (liblzma's `lzma_options_lzma.preset_dict` /
+/// `preset_dict_size` semantics).
+///
+/// Only the last `options.dict_size` bytes of `prefix` enter the
+/// match-finder window (the reference implementation's tail rule), and
+/// the stream's LZMA positions count from the start of that kept prefix
+/// tail — so a decoder must supply the same prefix
+/// ([`crate::lzma::lzma2::decode_lzma2_stream_with_prefix`]). The first
+/// emitted chunk is a reset-level-2 chunk (new properties, no
+/// dictionary reset): the preset prefix is the decoder's initial
+/// history, exactly as liblzma's LZMA2 encoder emits it.
+///
+/// Determinism: the output is a pure function of `(input, options,
+/// prefix)` — no hashing order or time dependence. Bounds: time and
+/// memory are `O(prefix_tail + input)`; the kept prefix tail is primed
+/// into the match finder once (store-only, the same cost the sequential
+/// path pays for those bytes), and a prefix longer than `dict_size`
+/// costs nothing beyond its tail. An empty `prefix` is identical to
+/// [`encode_lzma2_stream_with_options`] (byte-for-byte).
+///
+/// # Errors
+///
+/// Returns [`LzmaError::Corrupt`] on parameter validation failure.
+pub fn encode_lzma2_stream_with_prefix(
+    input: &[u8],
+    options: &LzmaOptions,
+    prefix: &[u8],
+) -> Result<Vec<u8>, LzmaError> {
+    options.validate()?;
+    let keep = prefix.len().min(options.dict_size as usize);
+    if keep == 0 || input.is_empty() {
+        return encode_lzma2_stream_inner(input, options, 0);
+    }
+    let mut combined = Vec::with_capacity(keep + input.len());
+    combined.extend_from_slice(&prefix[prefix.len() - keep..]);
+    combined.extend_from_slice(input);
+    encode_lzma2_stream_inner(&combined, options, keep)
+}
+
+/// Shared encoder body. `input` is either the caller's data (`base ==
+/// 0`) or the combined `prefix_tail ++ data` buffer (`base ==
+/// prefix_tail.len()`), in which case the first `base` positions are
+/// dictionary history primed into the match finder and only
+/// `input[base..]` is encoded.
+fn encode_lzma2_stream_inner(
+    input: &[u8],
+    options: &LzmaOptions,
+    base: usize,
+) -> Result<Vec<u8>, LzmaError> {
+    let seeded = base > 0;
     let lc = options.lc;
     let lp = options.lp;
     let pb = options.pb;
     let use_optimal = options.use_optimal_parser;
     let mut out = Vec::new();
 
-    if input.is_empty() {
+    if input.is_empty() || (seeded && base == input.len()) {
         // Empty input: single end-of-stream byte.
         out.push(0x00);
         return Ok(out);
@@ -212,7 +274,7 @@ pub fn encode_lzma2_stream_with_options(
     // sizes. State-reuse encoding via encode_chunk_inplace is
     // available as a public API for future LZMA2 reset_level=0 work
     // (see TODO 176 item A — requires decoder-side state-carry too).
-    let mut offset = 0;
+    let mut offset = base;
     let mut first_chunk = true;
     let mut props_pending = false;
 
@@ -233,6 +295,14 @@ pub fn encode_lzma2_stream_with_options(
         // tuning table already lands on).
         let mut mf =
             crate::codecs::Bt4MatchFinder::new(input, options.dict_size, nice_len, options.depth);
+        // Prime the preset-dictionary prefix into the tree: store-only
+        // inserts, exactly what liblzma's `mf->skip(mf, write_pos)`
+        // does after copying the prefix tail into the dictionary.
+        if seeded {
+            for p in 0..base {
+                mf.skip(p);
+            }
+        }
         let mut st = OptimumState::new(
             nice_len,
             options.dict_size,
@@ -255,14 +325,14 @@ pub fn encode_lzma2_stream_with_options(
         let budget = MAX_CHUNK_UNCOMPRESSED.saturating_sub(MATCH_LEN_MAX as usize + 1);
         let max_compressed = (u16::MAX as usize + 1).saturating_sub(32);
 
-        encoder.optimum_init(&mut st, input, &mut mf);
-        offset = 1.min(input.len());
+        encoder.optimum_init(&mut st, input, &mut mf, base);
+        offset = if seeded { base } else { 1.min(input.len()) };
         // The init literal belongs to the first chunk even when it is
         // the entire input (single-byte streams).
         let mut emitted_any = false;
 
         while offset < input.len() || !emitted_any {
-            let chunk_start = if emitted_any { offset } else { 0 };
+            let chunk_start = if emitted_any { offset } else { base };
             while offset < input.len() {
                 let (back, len) =
                     encoder.optimum_next_symbol(&mut st, input, &mut mf, offset as u32);
@@ -281,7 +351,14 @@ pub fn encode_lzma2_stream_with_options(
             let u_size = chunk_size - 1;
             let c_size = compressed.len() - 1;
             let reset_level: u8 = if first_chunk {
-                3
+                // 3 = full reset, 2 = props + state reset with the
+                // dictionary carried — a seeded stream's first chunk
+                // must keep the preset-dictionary history.
+                if seeded {
+                    2
+                } else {
+                    3
+                }
             } else if props_pending {
                 2
             } else {
@@ -315,6 +392,21 @@ pub fn encode_lzma2_stream_with_options(
     if !use_optimal && !options.use_bt4 {
         let mut mf =
             crate::lzma::encoder::match_finder::new_lzma_match_finder(input, options.dict_size);
+        // Seeded streams keep one primed fast-parse state across
+        // chunks: positions 0..base are inserted into the hash-2/3
+        // side tables once and the match finder is advanced over them
+        // (store-only), the counterpart of the optimal path's prefix
+        // priming.
+        let mut fast = if seeded {
+            let mut fast = crate::lzma::encoder::fast_parse::FastParseState::new();
+            for p in 0..base {
+                mf.advance();
+                fast.insert_side(input, p);
+            }
+            Some(fast)
+        } else {
+            None
+        };
         let mut encoder: Option<crate::lzma::encoder::Lzma1Encoder> = None;
         // Force a state reset (reset level >= 2) on the next shared
         // chunk after the bisect/raw fallback path, because those
@@ -339,21 +431,37 @@ pub fn encode_lzma2_stream_with_options(
                 );
             }
             let enc = encoder.as_mut().expect("encoder initialized");
-            let (compressed, end) = enc.encode_lazy_range(
-                input,
-                &mut mf,
-                offset,
-                budget,
-                (u16::MAX as usize + 1).saturating_sub(32),
-                options.max_chain_length,
-                options.nice_match,
-            );
+            let (compressed, end) = match fast.as_mut() {
+                Some(fast) => enc.encode_lazy_range_with_state(
+                    input,
+                    &mut mf,
+                    fast,
+                    offset,
+                    budget,
+                    (u16::MAX as usize + 1).saturating_sub(32),
+                    options.max_chain_length,
+                    options.nice_match,
+                ),
+                None => enc.encode_lazy_range(
+                    input,
+                    &mut mf,
+                    offset,
+                    budget,
+                    (u16::MAX as usize + 1).saturating_sub(32),
+                    options.max_chain_length,
+                    options.nice_match,
+                ),
+            };
             let chunk_size = end - offset;
             if compressed.len() <= u16::MAX as usize && chunk_size <= MAX_CHUNK_UNCOMPRESSED {
                 let u_size = chunk_size - 1;
                 let c_size = compressed.len() - 1;
                 let reset_level: u8 = if first_chunk {
-                    3
+                    if seeded {
+                        2
+                    } else {
+                        3
+                    }
                 } else if props_pending || force_state_reset {
                     2
                 } else {
@@ -392,6 +500,7 @@ pub fn encode_lzma2_stream_with_options(
                     pb,
                     use_optimal,
                     options,
+                    seeded,
                 )?;
                 // The fallback's chunks encode with fresh models at
                 // reset level >= 1, so the decoder ends up fully
@@ -424,6 +533,7 @@ pub fn encode_lzma2_stream_with_options(
             pb,
             use_optimal,
             options,
+            seeded,
         )?;
         offset += chunk_size;
     }

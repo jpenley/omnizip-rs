@@ -139,7 +139,7 @@ impl FastParseState {
     /// every position the match finder passes (find and skip alike),
     /// gated on at least 4 bytes being available (`hc4_skip`'s
     /// `mf_avail(mf) < 4` guard).
-    fn insert_side(&mut self, input: &[u8], pos: usize) {
+    pub(crate) fn insert_side(&mut self, input: &[u8], pos: usize) {
         if pos + 4 > input.len() {
             return;
         }
