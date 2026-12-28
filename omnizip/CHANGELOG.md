@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- PPMd7 is now the 7-Zip Ppmd7 (PPMdH) codec: the codec stream is the 7-Zip `Ppmd7z` format (port of 7-Zip's public-domain `Ppmd7.c`/`Ppmd7Enc.c`/`Ppmd7Dec.c`), so for the same order and arena size the encoder is byte-identical to 7-Zip and 7-Zip decodes our streams directly. On the 14-file Calgary corpus the packed sizes equal `7zz -m0=PPMd:o=4` (808,507 bytes) and `o=6` (768,940 bytes) exactly — closing the ratio gap vs 7-Zip — and decode runs at > 10 MiB/s in release (was ~0.3–0.5 MiB/s). The `PPMD\0` container carries the arena size after the order byte (14-byte header; old custom-format streams are no longer decoded). The 7z reader decodes `PPMd` folders and `SevenZipMethod::Ppmd` writes them ([#897](https://github.com/omnizip/omnizip-rs/issues/897)).
+
 ### Other
 
 - Move the RustCrypto stack to the 0.11 line and thiserror to 2 by @[object]
