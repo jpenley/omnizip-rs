@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Read the PPMd7 size from the 14-byte container header by @[object]
+
+### Fixed
+
 - Honor xz dictionary property; inline optimal-parser hot paths by @[object]
 
 ### Other
