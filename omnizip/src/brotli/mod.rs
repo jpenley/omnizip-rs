@@ -21,6 +21,7 @@ pub mod fast_encoder;
 pub mod from_spec_encoder;
 pub mod prefix;
 pub mod static_codes;
+pub(crate) mod window;
 
 // Archived modules: the original from-scratch encoder (encoder.rs,
 // huffman.rs, commands.rs, encoder_error.rs) and the table-based
@@ -34,14 +35,16 @@ use crate::codecs::{Capabilities, Codec, CodecId, CompressionLevel, OmnizipError
 /// Brotli quality 11 (the reference encoder's maximum).
 const DEFAULT_QUALITY: i32 = 11;
 
-/// Default window size: 22 = 4 MB (matches brotli spec default).
+/// Default window size hint (4 MiB, the brotli CLI default). The
+/// from-spec encoder emits WBITS=24 when `window_size` is omitted.
 pub const DEFAULT_WINDOW_SIZE: u8 = 22;
 
 /// Minimum legal Brotli window size (per RFC 7932).
 pub const MIN_WINDOW_SIZE: u8 = 10; // 1 KB
 
-/// Maximum legal Brotli window size (per RFC 7932).
-pub const MAX_WINDOW_SIZE: u8 = 24; // 16 MB
+/// Maximum supported window size: RFC 7932 streams use WBITS <= 24
+/// (16 MiB); 25..=30 use the RFC 7932 large-window extension.
+pub const MAX_WINDOW_SIZE: u8 = 30; // 1 GiB (large-window extension)
 
 /// Brotli input mode: hints the encoder about content type. Different
 /// modes use different prefix-code tables.
@@ -65,12 +68,17 @@ pub enum BrotliMode {
 /// All fields are optional; `Default` produces the same output as
 /// [`BrotliCodec::compress`] at `CompressionLevel::default()`.
 ///
-/// The from-spec encoder emits window bits 24 for every quality. Option
-/// combinations it cannot honour are rejected with an explicit error rather
-/// than silently ignored:
+/// The from-spec encoder emits WBITS=24 (16 MiB) by default for every
+/// quality. `window_size` 25..=30 selects the RFC 7932 large-window
+/// extension (14-bit WBITS header with the large-window flag, full
+/// `(1 << window_size) - 16` backward-distance window, and the
+/// large-window distance-code alphabet, decodable by standard
+/// `brotli -d`). Option combinations the encoder cannot honour are
+/// rejected with an explicit error rather than silently ignored:
 ///
-/// - `window_size`: rejected with `LevelOutOfRange` outside 10..=24 and
-///   with `Unsupported` for values other than 24.
+/// - `window_size`: rejected with `LevelOutOfRange` outside 10..=30,
+///   and with `Unsupported` for 10..=23 (only 24 and the large-window
+///   values 25..=30 are emitted).
 /// - `mode`: `Text`/`Font` are rejected with `Unsupported` (the encoder
 ///   uses a single generic context model).
 /// - `custom_dictionary`: rejected with `Unsupported`.
@@ -93,7 +101,8 @@ pub struct BrotliOptions<'a> {
     /// `Some(1)` is the two-pass fast tier; `BROTLI_TP_BAND=1` extends the
     /// fast q1-class band to q2–q9 (q1-class speed at q1-class ratio).
     pub quality: Option<i32>,
-    /// Window size as `log2(bytes)` (10..=24). `None` defaults to 22 (4 MB).
+    /// Window size as `log2(bytes)` (24, or 25..=30 for the RFC 7932
+    /// large-window extension). `None` emits WBITS=24 (16 MiB).
     pub window_size: Option<u8>,
     /// Input content hint. `Default` is `Generic`.
     pub mode: BrotliMode,
@@ -169,12 +178,11 @@ impl BrotliCodec {
                     max: MAX_WINDOW_SIZE,
                 });
             }
-            if window_size != from_spec_encoder::WINDOW_BITS {
+            if window_size != from_spec_encoder::WINDOW_BITS && !(25..=30).contains(&window_size) {
                 return Err(OmnizipError::unsupported(
                     CodecId::BROTLI,
                     format!(
-                        "window_size {window_size} is not emitted by the from-spec encoder (it emits {})",
-                        from_spec_encoder::WINDOW_BITS
+                        "window_size {window_size} is not emitted by the from-spec encoder (it emits 24 or large-window 25..=30)"
                     ),
                 ));
             }
@@ -194,7 +202,14 @@ impl BrotliCodec {
                 "custom_dictionary history is not implemented by the encoder",
             ));
         }
-        Ok(from_spec_encoder::compress_with_quality(plaintext, quality))
+        let window_bits = options
+            .window_size
+            .unwrap_or(from_spec_encoder::WINDOW_BITS);
+        Ok(from_spec_encoder::compress_with_quality_and_window(
+            plaintext,
+            quality,
+            window_bits,
+        ))
     }
 }
 
@@ -397,6 +412,39 @@ mod tests {
             },
         );
         assert!(matches!(dict, Err(OmnizipError::Unsupported { .. })));
+    }
+
+    #[test]
+    fn large_window_options_emit_extension_header() {
+        let data = b"The quick brown fox jumps over the lazy dog. ".repeat(120);
+        for window_size in [25u8, 26, 30] {
+            let opts = BrotliOptions {
+                quality: Some(11),
+                window_size: Some(window_size),
+                ..BrotliOptions::default()
+            };
+            let out = BrotliCodec
+                .compress_with_options(&data, opts)
+                .expect("large-window encode");
+            let (hdr, _) = decoder::parse_frame_header(&out, 0).expect("header");
+            assert_eq!(hdr.window_bits, window_size);
+            assert!(hdr.large_window);
+            assert_eq!(decoder::decode(&out).expect("decode"), data);
+            assert_eq!(
+                out,
+                BrotliCodec
+                    .compress_with_options(&data, opts)
+                    .expect("deterministic")
+            );
+        }
+        let too_big = BrotliCodec.compress_with_options(
+            &data,
+            BrotliOptions {
+                window_size: Some(31),
+                ..BrotliOptions::default()
+            },
+        );
+        assert!(matches!(too_big, Err(OmnizipError::LevelOutOfRange { .. })));
     }
 
     #[test]

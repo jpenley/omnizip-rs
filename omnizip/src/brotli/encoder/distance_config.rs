@@ -22,14 +22,29 @@ pub struct DistanceConfig {
     pub npostfix: u8,
     /// NDIRECT_CODE field (0-15): determines NDIRECT = NDIRECT_CODE << NPOSTFIX.
     pub ndirect_code: u8,
+    /// RFC 7932 large-window distance alphabet (WBITS > 24): the
+    /// Huffman-tree alphabet uses the 62-bit large-window maximum
+    /// (`16 + NDIRECT + (62 << (NPOSTFIX + 1))` symbols) instead of
+    /// the standard 24-bit one.
+    pub large_window: bool,
 }
 
 impl DistanceConfig {
-    /// Create a new config with the given parameters.
+    /// Create a new config with the given parameters (standard window).
     pub const fn new(npostfix: u8, ndirect_code: u8) -> Self {
         Self {
             npostfix,
             ndirect_code,
+            large_window: false,
+        }
+    }
+
+    /// Create a config for a standard or large-window distance alphabet.
+    pub const fn new_for_window(npostfix: u8, ndirect_code: u8, large_window: bool) -> Self {
+        Self {
+            npostfix,
+            ndirect_code,
+            large_window,
         }
     }
 
@@ -43,9 +58,14 @@ impl DistanceConfig {
         NUM_SHORT + self.ndirect()
     }
 
-    /// Full distance alphabet size.
+    /// Full distance alphabet size (standard 24-bit maximum, or the
+    /// large-window 62-bit maximum when `large_window` is set).
     pub fn alphabet_size(&self) -> usize {
-        self.num_direct() as usize + (48usize << self.npostfix)
+        if self.large_window {
+            self.num_direct() as usize + (124usize << self.npostfix)
+        } else {
+            self.num_direct() as usize + (48usize << self.npostfix)
+        }
     }
 
     /// Choose NPOSTFIX/NDIRECT_CODE heuristically from the distance distribution.
@@ -54,19 +74,20 @@ impl DistanceConfig {
     /// >=20% of distances are short (beneficial for direct codes).
     #[must_use]
     pub fn choose(commands: &[super::super::from_spec_encoder::Command], quality: i32) -> Self {
+        let large_window = crate::brotli::window::large_window();
         // BROTLI_NPOSTFIX forces a specific config (measurement).
         if let Ok(np) = std::env::var("BROTLI_NPOSTFIX") {
             let ndc = std::env::var("BROTLI_NDIRECT_CODE")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3);
-            return Self::new(np.parse().unwrap_or(0), ndc);
+            return Self::new_for_window(np.parse().unwrap_or(0), ndc, large_window);
         }
         // Upstream runs the distance-parameter cost search only at q10+
         // (BrotliBuildMetaBlock vs the greedy metablock path); q4-9 keep
         // the fast heuristic.
         if quality >= 10 && !std::env::var("BROTLI_NO_DSEARCH").is_ok() {
-            if let Some(cfg) = Self::search(commands) {
+            if let Some(cfg) = Self::search(commands, large_window) {
                 return cfg;
             }
         }
@@ -83,13 +104,16 @@ impl DistanceConfig {
         // allocated one Vec per candidate and walked the distance
         // stream five times (~4% of q2 encode time).
         let candidates = [
-            Self::new(0, 0),
-            Self::new(0, 12),
-            Self::new(1, 0),
-            Self::new(1, 3),
-            Self::new(2, 0),
+            Self::new_for_window(0, 0, large_window),
+            Self::new_for_window(0, 12, large_window),
+            Self::new_for_window(1, 0, large_window),
+            Self::new_for_window(1, 3, large_window),
+            Self::new_for_window(2, 0, large_window),
         ];
-        let mut freqs = [[0u32; 256]; 5];
+        let mut freqs: Vec<Vec<u32>> = candidates
+            .iter()
+            .map(|cfg| vec![0u32; cfg.alphabet_size()])
+            .collect();
         let mut any = false;
         for c in commands.iter() {
             if c.copy_len > 0 && c.distance > 0 {
@@ -102,7 +126,7 @@ impl DistanceConfig {
             }
         }
         if !any {
-            return Self::new(0, 0);
+            return Self::new_for_window(0, 0, large_window);
         }
         let mut best = candidates[0];
         let mut best_cost = u64::MAX;
@@ -138,17 +162,20 @@ impl DistanceConfig {
     /// including its between-npostfix halving. Returns None when some
     /// distance exceeds a trial's max_distance (upstream skips such
     /// configs the same way).
-    fn search(commands: &[super::super::from_spec_encoder::Command]) -> Option<Self> {
+    fn search(
+        commands: &[super::super::from_spec_encoder::Command],
+        large_window: bool,
+    ) -> Option<Self> {
         // Upstream ComputeDistanceCost walks each command's stored
         // distance CODE (short code 0..15 for ring-reachable distances,
         // else `distance + 15`), not the raw distance.
         let codes = crate::brotli::from_spec_encoder::search_distance_codes(commands, 0);
-        let mut best = Self::new(0, 0);
+        let mut best = Self::new_for_window(0, 0, large_window);
         let mut best_cost = f64::INFINITY;
         let mut ndirect_msb: u32 = 0;
         for npostfix in 0..=3u8 {
             while ndirect_msb < 16 {
-                let cfg = Self::new(npostfix, ndirect_msb as u8);
+                let cfg = Self::new_for_window(npostfix, ndirect_msb as u8, large_window);
                 let alphabet = cfg.alphabet_size();
                 let mut hist = vec![0u32; alphabet];
                 let mut extra_bits = 0f64;
@@ -192,6 +219,9 @@ impl DistanceConfig {
 }
 
 fn symbol_for_cost(d: u32, cfg: &DistanceConfig) -> u32 {
+    if cfg.large_window {
+        return prefix_encode_distance(d, cfg).0;
+    }
     let ndirect = cfg.ndirect();
     if d < 16 + ndirect {
         return d;
