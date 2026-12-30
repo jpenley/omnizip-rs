@@ -591,6 +591,7 @@ pub(crate) fn decode_compressed_metablock_full(
     nbltypesd: Option<u32>,
     output_base: usize,
     max_backward_distance: u32,
+    large_window: bool,
     prior_output: &[u8],
     ctx_in: (u8, u8),
     dist_rb: &mut [u32; 4],
@@ -668,6 +669,7 @@ pub(crate) fn decode_compressed_metablock_full(
         context_modes,
         output_base,
         max_backward_distance,
+        large_window,
         prior_output,
         ctx_in,
         dist_rb,
@@ -692,6 +694,7 @@ pub(crate) fn decode_compressed_metablock_full_with_trees(
     ntreesd: Option<u32>,
     output_base: usize,
     max_backward_distance: u32,
+    large_window: bool,
     prior_output: &[u8],
     ctx_in: (u8, u8),
     dist_rb: &mut [u32; 4],
@@ -729,6 +732,7 @@ pub(crate) fn decode_compressed_metablock_full_with_trees(
         context_modes,
         output_base,
         max_backward_distance,
+        large_window,
         prior_output,
         ctx_in,
         dist_rb,
@@ -753,6 +757,7 @@ fn finish_metablock_decode(
     context_modes: Vec<ContextMode>,
     output_base: usize,
     max_backward_distance: u32,
+    large_window: bool,
     prior_output: &[u8],
     ctx_in: (u8, u8),
     dist_rb: &mut [u32; 4],
@@ -811,7 +816,11 @@ fn finish_metablock_decode(
     let (cmd_trees, p) = read_tree_group(data, br.bit_pos(), 704, cmd_bt.num_block_types)?;
     br.set_bit_pos(p);
     let p_after_cmdtrees = br.bit_pos();
-    let dist_alphabet_size = num_direct_distance_codes as usize + (48usize << npostfix);
+    let dist_alphabet_size = if large_window {
+        num_direct_distance_codes as usize + (124usize << npostfix)
+    } else {
+        num_direct_distance_codes as usize + (48usize << npostfix)
+    };
     let (dist_trees, p) = read_tree_group(data, br.bit_pos(), dist_alphabet_size, ntreesd)?;
     br.set_bit_pos(p);
     let p_after_disttrees = br.bit_pos();

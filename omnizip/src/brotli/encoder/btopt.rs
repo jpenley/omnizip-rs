@@ -174,8 +174,7 @@ pub(crate) fn build_dict_at(
             continue;
         }
         let global_pos = mlen_offset + pos;
-        let max_dist =
-            (global_pos as u32).min(crate::brotli::from_spec_encoder::MAX_BACKWARD_DISTANCE);
+        let max_dist = (global_pos as u32).min(crate::brotli::window::max_backward_distance());
         if let Some((d, wl, _finder_tl)) =
             crate::brotli::encoder::dict_hash::find_match(input, pos, max_dist)
         {
@@ -379,7 +378,7 @@ fn dp_pass(
             // route through the CODE_DICT relax (and only when
             // dict_at recorded the entry — the backtrack resolves
             // through it).
-            if u64::from(dist) > crate::brotli::from_spec_encoder::MAX_BACKWARD_DISTANCE as u64 {
+            if u64::from(dist) > crate::brotli::window::max_backward_distance() as u64 {
                 if let Some((d, wl, _tl)) = dict_at[i] {
                     if d == dist {
                         if let Some(sym) = find_cmd_symbol(ilen, wl) {
@@ -653,8 +652,7 @@ mod tests {
                 assert!(k + 1 == cmds.len(), "copy_len 0 outside trailing command");
                 continue;
             }
-            let max_dist =
-                (pos as u32).min(crate::brotli::from_spec_encoder::MAX_BACKWARD_DISTANCE);
+            let max_dist = (pos as u32).min(crate::brotli::window::max_backward_distance());
             let is_dict = cmd.distance > max_dist;
             if is_dict {
                 let mut scratch = Vec::new();

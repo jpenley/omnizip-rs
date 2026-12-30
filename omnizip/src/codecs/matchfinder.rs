@@ -658,12 +658,34 @@ impl<'a> HashChainMatchFinder<'a> {
         if pos + hash_bytes as usize > data.len() {
             return 0;
         }
-        let mut acc = 0u32;
-        for k in 0..hash_bytes {
-            acc |= u32::from(data[pos + k as usize]) << (8 * k);
+        if hash_bytes <= 4 {
+            let mut acc = 0u32;
+            for k in 0..hash_bytes {
+                acc |= u32::from(data[pos + k as usize]) << (8 * k);
+            }
+            let h = acc.wrapping_mul(HASH_PRIME) >> (32 - hash_log);
+            return h as usize & ((1usize << hash_log) - 1);
         }
-        let h = acc.wrapping_mul(HASH_PRIME) >> (32 - hash_log);
-        h as usize & ((1usize << hash_log) - 1)
+        // >4-byte keys (long-range far-match finders) mix 64-bit words;
+        // the <=4-byte path above stays bit-identical to existing codecs.
+        let n = hash_bytes.min(32) as usize;
+        let mut mixed = 0u64;
+        let mut base = 0usize;
+        let mut word_idx = 0u64;
+        while base < n {
+            let len = (n - base).min(8);
+            let mut acc = 0u64;
+            for j in 0..len {
+                acc |= u64::from(data[pos + base + j]) << (8 * j);
+            }
+            mixed ^= acc
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15 ^ word_idx.wrapping_mul(0xD6E8_FEB8_6659_FD93))
+                .rotate_left(17 + (word_idx as u32 & 31));
+            base += 8;
+            word_idx += 1;
+        }
+        let mixed = mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        ((mixed >> (64 - hash_log)) as usize) & ((1usize << hash_log) - 1)
     }
 
     /// Insert `pos` into the hash table + chain.

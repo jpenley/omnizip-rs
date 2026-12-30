@@ -32,8 +32,8 @@ use crate::brotli::from_spec_encoder::{
     lit_split_forced_now, parse_input_with_offset, reverse_bits, split_cmd_symbols_optimal,
     split_literals, split_symbol_stream_optimal, write_block_switch_header, write_context_map,
     write_varlen_uint8, zopfli_max_len, Command, RepBuffer, CL_CODE_TO_WIRE,
-    CODE_LENGTH_CODE_ORDER, K_STATIC_CONTEXT_MAP_COMPLEX_UTF8, LIT0, MAX_BACKWARD_DISTANCE,
-    MIN_MATCH, NTREES_COMPLEX_UTF8,
+    CODE_LENGTH_CODE_ORDER, K_STATIC_CONTEXT_MAP_COMPLEX_UTF8, LIT0, MIN_MATCH,
+    NTREES_COMPLEX_UTF8,
 };
 use crate::brotli::prefix::kCmdLut;
 
@@ -61,7 +61,7 @@ pub(crate) fn encode_huffman_chunk_into(
     let is_text = is_text_like(input);
     let (max_chain, nice_match, _, _, _, hash_log) = brotli_quality_config(quality, is_text);
     let config = crate::codecs::HashChainConfig {
-        dict_size: MAX_BACKWARD_DISTANCE,
+        dict_size: crate::brotli::window::max_backward_distance(),
         min_match: MIN_MATCH,
         max_chain_length: max_chain,
         nice_match,
@@ -75,7 +75,7 @@ pub(crate) fn encode_huffman_chunk_into(
     // it, sub-1 MiB structured text loses every repcode match
     // (plists q5 was S=1.20 vs ref — ref-parity task 06).
     let mut bank = build_greedy_bank(input, quality);
-    let hist_start = mlen_offset.min(MAX_BACKWARD_DISTANCE as usize);
+    let hist_start = mlen_offset.min(crate::brotli::window::max_backward_distance() as usize);
     let _ = hist_start; // history unavailable on this path (single-chunk callers)
     encode_huffman_chunk_body(
         bw,
@@ -151,7 +151,7 @@ pub(crate) fn encode_huffman_chunk_body(
         for c in &commands {
             pos += c.insert_len as usize;
             if c.copy_len > 0 {
-                let max_dist = (pos as u32).min(MAX_BACKWARD_DISTANCE);
+                let max_dist = (pos as u32).min(crate::brotli::window::max_backward_distance());
                 let advance = if c.distance > max_dist {
                     let mut scratch = Vec::new();
                     match crate::brotli::dictionary::dictionary_lookup(
@@ -178,7 +178,7 @@ pub(crate) fn encode_huffman_chunk_body(
             for c in &commands {
                 p2 += c.insert_len as usize;
                 if c.copy_len > 0 {
-                    let max_dist = (p2 as u32).min(MAX_BACKWARD_DISTANCE);
+                    let max_dist = (p2 as u32).min(crate::brotli::window::max_backward_distance());
                     let advance = if c.distance > max_dist {
                         let mut scratch = Vec::new();
                         match crate::brotli::dictionary::dictionary_lookup(
@@ -649,14 +649,15 @@ pub(crate) fn emit_metablock_from_commands(
         sim_len += cmd.insert_len as usize;
         let copy_advance = if cmd.copy_len > 0 {
             let copy_start_global = mlen_offset + sim_len;
-            let max_dist = (copy_start_global as u32).min(MAX_BACKWARD_DISTANCE);
+            let max_dist =
+                (copy_start_global as u32).min(crate::brotli::window::max_backward_distance());
             // Use GLOBAL position for is_dict check. Cross-chunk LZ77
             // references have distance > local output length but ≤
             // global position. Using local position misidentifies them
             // as dict references, corrupting the advance accounting
             // and causing context ID mismatches between encoder and decoder.
-            let is_dict =
-                (cmd.distance as usize) > copy_start_global.min(MAX_BACKWARD_DISTANCE as usize);
+            let is_dict = (cmd.distance as usize)
+                > copy_start_global.min(crate::brotli::window::max_backward_distance() as usize);
             if is_dict {
                 dict_bytes.clear();
                 if dictionary_lookup(&mut dict_bytes, cmd.copy_len, cmd.distance as i32, max_dist)
@@ -1580,7 +1581,7 @@ pub(crate) fn emit_metablock_from_commands(
     // code-length arrays shrink; the smoothed counts no longer match
     // the symbol stream (the reference pays the same small cost).
     {
-        let mut good_for_rle = vec![0u8; 704];
+        let mut good_for_rle = vec![0u8; 704.max(dist_alphabet)];
         for freq in &mut lit_freqs {
             crate::brotli::encoder::block_splitter::optimize_huffman_counts_for_rle(
                 freq,
@@ -1689,7 +1690,8 @@ pub(crate) fn emit_metablock_from_commands(
                 out_pos += cmd.insert_len as usize;
                 if cmd.copy_len > 0 {
                     let is_dict = (cmd.distance as usize)
-                        > (mlen_offset + out_pos).min(MAX_BACKWARD_DISTANCE as usize);
+                        > (mlen_offset + out_pos)
+                            .min(crate::brotli::window::max_backward_distance() as usize);
                     if is_dict {
                         rep.on_dict_reference(false);
                     } else if rep.find_rep_code(cmd.distance).is_some() {

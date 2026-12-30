@@ -431,10 +431,24 @@ impl RepBuffer {
     }
 }
 
-/// Encode the WBITS field for `WINDOW_BITS` (RFC 7932 §9.1).
+/// Encode the WBITS field for the active window (RFC 7932 §9.1 for
+/// WBITS <= 24; 14-bit large-window header for WBITS 25..=30:
+/// `0x11` marker followed by the 6-bit WBITS value, LSB-first).
 fn write_wbits(bw: &mut BitWriter) {
-    bw.write_bits(1, 1);
-    bw.write_bits(u32::from(WINDOW_BITS - 17), 3);
+    let wb = crate::brotli::window::window_bits();
+    if crate::brotli::window::large_window() {
+        bw.write_bits(0x11 | (u32::from(wb & 0x3F) << 8), 14);
+        return;
+    }
+    if wb == 16 {
+        bw.write_bits(0, 1);
+    } else if wb == 17 {
+        bw.write_bits(1, 7);
+    } else if wb > 17 {
+        bw.write_bits(((u32::from(wb - 17)) << 1) | 1, 4);
+    } else {
+        bw.write_bits(((u32::from(wb - 8)) << 4) | 1, 7);
+    }
 }
 
 /// Reverse the low `n` bits of `v`. Used to convert MSB-first
@@ -487,6 +501,17 @@ macro_rules! env_str {
 pub(crate) use env_str;
 
 pub fn compress_with_quality(input: &[u8], quality: i32) -> Vec<u8> {
+    compress_with_quality_and_window(input, quality, WINDOW_BITS)
+}
+
+/// Compress at a given Brotli quality level with an explicit window
+/// selector: 24 emits the standard WBITS=24 header; 25..=30 emits the
+/// RFC 7932 large-window extension header and searches the full
+/// `(1 << window_bits) - 16` backward window.
+#[must_use]
+pub fn compress_with_quality_and_window(input: &[u8], quality: i32, window_bits: u8) -> Vec<u8> {
+    let large_window = window_bits > WINDOW_BITS;
+    let _window_guard = crate::brotli::window::enter(window_bits, large_window);
     let q = quality.clamp(0, 11);
     if input.is_empty() {
         return empty_frame();
@@ -496,7 +521,7 @@ pub fn compress_with_quality(input: &[u8], quality: i32) -> Vec<u8> {
     // BrotliCompressBlockFast): byte-exact with the CLI's q1 on most
     // content at a fraction of its time. BROTLI_FS_Q1 restores the
     // from-spec path for q1.
-    if q == 1 && !env_flag!("BROTLI_FS_Q1") {
+    if q == 1 && !large_window && !env_flag!("BROTLI_FS_Q1") {
         return crate::brotli::fast_encoder::compress_two_pass_q1(input);
     }
     // Opt-in legacy fragment band (BROTLI_TP_BAND=1; default off):
@@ -504,7 +529,7 @@ pub fn compress_with_quality(input: &[u8], quality: i32) -> Vec<u8> {
     // two-pass tier for q1-class speed at q1-class output sizes.
     // Kept as an escape hatch for callers that prioritise encode time
     // over ratio; the default routing uses the quality tiers.
-    if env_flag!("BROTLI_TP_BAND") && !env_flag!("BROTLI_NO_TP_Q5") {
+    if env_flag!("BROTLI_TP_BAND") && !env_flag!("BROTLI_NO_TP_Q5") && !large_window {
         let contest_min: usize = std::env::var("BROTLI_CONTEST_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -543,6 +568,11 @@ pub fn compress_with_quality(input: &[u8], quality: i32) -> Vec<u8> {
         .and_then(|v| v.parse().ok())
     {
         sz
+    } else if large_window && q >= 4 {
+        // Largest legal metablock (MLEN 24-bit = 16 MiB): maximize the
+        // chunk-local H10 window and halve metablock resets; the shared
+        // far-match finder covers the rest of the large window.
+        1 << 24
     } else if q == 6 {
         1 << 17 // 128 KiB
     } else if q == 9 {
@@ -591,13 +621,20 @@ pub fn compress_with_quality(input: &[u8], quality: i32) -> Vec<u8> {
     // dispatch inside the chunk body handles every quality.
     if q >= 2 {
         // Shared MF path: one match finder over the full input.
+        // Large-window q10/11 uses the shared hash-chain finder as a
+        // full-window far-match source for the HQ parse: widen its hash
+        // to an 8-byte key (long-distance matches are long) and cap the
+        // chain walk so it stays a cheap supplement to the local H10
+        // tree. Standard-window configs are unchanged.
+        let far_matcher = large_window && q >= 10;
+        let prime_before_chunk = q < 10 || far_matcher || env_flag!("BROTLI_ITERCAND");
         let mf_config = crate::codecs::HashChainConfig {
-            dict_size: MAX_BACKWARD_DISTANCE,
+            dict_size: crate::brotli::window::max_backward_distance(),
             min_match: MIN_MATCH,
-            max_chain_length: max_chain,
-            nice_match,
-            hash_log,
-            hash_bytes: 4,
+            max_chain_length: if far_matcher { 512 } else { max_chain },
+            nice_match: if far_matcher { 325 } else { nice_match },
+            hash_log: if far_matcher { 22 } else { hash_log },
+            hash_bytes: if far_matcher { 8 } else { 4 },
             max_match_length: zopfli_max_len(q),
         };
         // Multi-threaded chunk encoding for the zopfli tiers (q10-11;
@@ -637,13 +674,17 @@ pub fn compress_with_quality(input: &[u8], quality: i32) -> Vec<u8> {
                         .enumerate()
                         .map(|(w, slice)| {
                             scope.spawn(move || {
+                                let _worker_window =
+                                    crate::brotli::window::enter(window_bits, large_window);
                                 let mut mf =
                                     crate::codecs::HashChainMatchFinder::new(input, mf_config);
                                 for (i, slot) in slice.iter_mut().enumerate() {
                                     let offset = (w * per + i) * chunk_size;
                                     let end = (offset + chunk_size).min(input.len());
                                     let is_last = end == input.len();
-                                    mf.prime_until(offset);
+                                    if prime_before_chunk {
+                                        mf.prime_until(offset);
+                                    }
                                     let mut chunk_bw = BitWriter::new();
                                     encode_huffman_chunk_with_shared_mf(
                                         &mut chunk_bw,
@@ -694,6 +735,9 @@ pub fn compress_with_quality(input: &[u8], quality: i32) -> Vec<u8> {
         while offset < input.len() {
             let end = (offset + chunk_size).min(input.len());
             let is_last = end == input.len();
+            if far_matcher {
+                shared_mf.prime_until(offset);
+            }
             let t0 = crate::clock::Clock::now();
             encode_huffman_chunk_with_shared_mf(
                 &mut bw,
@@ -835,7 +879,8 @@ fn encode_huffman_chunk_with_shared_mf(
 ) {
     let chunk = &full_input[chunk_start..chunk_end];
     let ctx_in = carried_lit_ctx(full_input, chunk_start);
-    let hist_start = chunk_start.saturating_sub(MAX_BACKWARD_DISTANCE as usize);
+    let hist_start =
+        chunk_start.saturating_sub(crate::brotli::window::max_backward_distance() as usize);
     let history = &full_input[hist_start..chunk_start];
     encode_huffman_chunk_body(
         bw,
@@ -928,7 +973,8 @@ pub(crate) fn build_symbol_stream(
         // LZ77 references as dictionary refs and desyncs the rep model.
         let is_dict_ref = cmd.copy_len > 0
             && (cmd.distance as usize)
-                > (mlen_offset + output_pos).min(MAX_BACKWARD_DISTANCE as usize);
+                > (mlen_offset + output_pos)
+                    .min(crate::brotli::window::max_backward_distance() as usize);
 
         // Try implicit rep0 command: the command symbol itself implies
         // "use last distance" (kCmdLut symbols 0-127, i.e. insert ≤ 9
@@ -1040,7 +1086,8 @@ pub(crate) fn build_symbol_stream(
             output_pos += if is_dict_ref {
                 // Dict transforms can change length; query the actual length.
                 let global_pos = mlen_offset + output_pos;
-                let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                let max_dist =
+                    (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                 let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
                 match dictionary_lookup(&mut tmp, cmd.copy_len, cmd.distance as i32, max_dist) {
                     Some(()) => tmp.len(),
@@ -1063,11 +1110,12 @@ pub(crate) fn build_symbol_stream(
         // with length-changing transforms (prefix/suffix/omit), the
         // transformed length may differ from copy_len (= word_length).
         let advance = if cmd.copy_len > 0 {
-            let is_dict =
-                (cmd.distance as usize) > (mlen_offset + end).min(MAX_BACKWARD_DISTANCE as usize);
+            let is_dict = (cmd.distance as usize)
+                > (mlen_offset + end).min(crate::brotli::window::max_backward_distance() as usize);
             if is_dict {
                 let global_pos = mlen_offset + end;
-                let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                let max_dist =
+                    (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                 let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
                 match dictionary_lookup(&mut tmp, cmd.copy_len, cmd.distance as i32, max_dist) {
                     Some(()) => tmp.len(),
@@ -1105,7 +1153,8 @@ pub(crate) fn search_distance_codes(commands: &[Command], mlen_offset: usize) ->
         output_pos += cmd.insert_len as usize;
         let is_dict_ref = cmd.copy_len > 0
             && (cmd.distance as usize)
-                > (mlen_offset + output_pos).min(MAX_BACKWARD_DISTANCE as usize);
+                > (mlen_offset + output_pos)
+                    .min(crate::brotli::window::max_backward_distance() as usize);
         let hint = cmd.dist_code;
         let can_use_implicit = cmd.copy_len > 0
             && !is_dict_ref
@@ -1148,7 +1197,8 @@ pub(crate) fn search_distance_codes(commands: &[Command], mlen_offset: usize) ->
             }
             output_pos += if is_dict_ref {
                 let global_pos = mlen_offset + output_pos;
-                let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                let max_dist =
+                    (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                 let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
                 match dictionary_lookup(&mut tmp, cmd.copy_len, cmd.distance as i32, max_dist) {
                     Some(()) => tmp.len(),
@@ -1629,12 +1679,13 @@ fn rewrite_for_rep_codes(
         // Cross-chunk LZ77 references have distance > local cur but ≤ global
         // output position, so they're NOT dict references.
         let global_output_pos = mlen_offset + cur;
-        let is_dict = (dist as usize) > global_output_pos.min(MAX_BACKWARD_DISTANCE as usize);
+        let is_dict = (dist as usize)
+            > global_output_pos.min(crate::brotli::window::max_backward_distance() as usize);
         if is_dict {
             // For dict references, advance by the transformed length
             // (may differ from copy_len when transforms add/remove bytes).
             let global_pos = mlen_offset + cur;
-            let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+            let max_dist = (global_pos as u32).min(crate::brotli::window::max_backward_distance());
             let advance = {
                 let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
                 match dictionary_lookup(&mut tmp, cmd.copy_len, cmd.distance as i32, max_dist) {
@@ -1845,7 +1896,7 @@ fn optimal_parse_with_costs_ext(
     let mut closest_at: Vec<Option<(u32, u32, u32, bool)>> = vec![None; n];
     for pos in 0..n {
         let global_pos = mlen_offset + pos;
-        let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+        let max_dist = (global_pos as u32).min(crate::brotli::window::max_backward_distance());
 
         if pos + MIN_MATCH as usize <= n {
             mf.advance();
@@ -2212,7 +2263,8 @@ impl DistCostModel {
             if cmd.copy_len > 0 {
                 has_copy = true;
                 let is_dict = (cmd.distance as usize)
-                    > (mlen_offset + cur).min(MAX_BACKWARD_DISTANCE as usize);
+                    > (mlen_offset + cur)
+                        .min(crate::brotli::window::max_backward_distance() as usize);
                 if with_cmd_costs {
                     if let Some(sym) = find_cmd_symbol(cmd.insert_len, cmd.copy_len) {
                         cmd_freq[sym] += 1;
@@ -2498,7 +2550,7 @@ fn zopfli_parse_ext(
         for pos in 0..n {
             cand_off.push(cand_flat.len() as u32);
             let global_pos = mlen_offset + pos;
-            let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+            let max_dist = (global_pos as u32).min(crate::brotli::window::max_backward_distance());
             if pos + MIN_MATCH as usize <= n {
                 mf.advance();
                 mf.find_candidates_into_patience(
@@ -3099,10 +3151,12 @@ fn zopfli_parse_ext(
         let mut diverged = false;
         for (idx, (ins_start, cstart, cend, ins, cpy, dist)) in bt_trace.iter().enumerate() {
             let wstart = wcur + *ins as usize;
-            let wend_dict =
-                (*dist as usize) > (mlen_offset + wstart).min(MAX_BACKWARD_DISTANCE as usize);
+            let wend_dict = (*dist as usize)
+                > (mlen_offset + wstart)
+                    .min(crate::brotli::window::max_backward_distance() as usize);
             let wadv = if wend_dict {
-                let max_d = ((mlen_offset + wstart) as u32).min(MAX_BACKWARD_DISTANCE);
+                let max_d = ((mlen_offset + wstart) as u32)
+                    .min(crate::brotli::window::max_backward_distance());
                 let mut tmp = Vec::new();
                 match dictionary_lookup(&mut tmp, *cpy, *dist as i32, max_d) {
                     Some(()) => tmp.len(),
@@ -3250,7 +3304,7 @@ fn zopfli_collect_tree(
     for pos in 0..n {
         cand_off.push(cand_flat.len() as u32);
         let global_pos = mlen_offset + pos;
-        let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+        let max_dist = (global_pos as u32).min(crate::brotli::window::max_backward_distance());
         if pos + MIN_MATCH as usize <= n {
             tree.find_candidates_into(pos, 16, &mut buf);
             for m in &buf {
@@ -3394,7 +3448,7 @@ fn zopfli_iterative_parse(
             })
             .unwrap_or((24, 64, 17));
         let greedy_config = crate::codecs::HashChainConfig {
-            dict_size: MAX_BACKWARD_DISTANCE,
+            dict_size: crate::brotli::window::max_backward_distance(),
             min_match: MIN_MATCH,
             max_chain_length: gc,
             nice_match: gn,
@@ -3416,7 +3470,7 @@ fn zopfli_iterative_parse(
     }
     if input.len() <= 1 << 20 && quality >= 10 {
         let light_config = crate::codecs::HashChainConfig {
-            dict_size: MAX_BACKWARD_DISTANCE,
+            dict_size: crate::brotli::window::max_backward_distance(),
             min_match: MIN_MATCH,
             max_chain_length: 16,
             nice_match: 96,
@@ -3452,7 +3506,7 @@ fn zopfli_iterative_parse(
     let _ = quality;
     let (max_chain, nice_match, _, _, _, hash_log) = brotli_quality_config(11, true);
     let config = crate::codecs::HashChainConfig {
-        dict_size: MAX_BACKWARD_DISTANCE,
+        dict_size: crate::brotli::window::max_backward_distance(),
         min_match: MIN_MATCH,
         max_chain_length: max_chain,
         nice_match,
@@ -3565,10 +3619,12 @@ fn zopfli_iterative_parse(
                     }
                     if cmd.copy_len > 0 {
                         let is_dict = (cmd.distance as usize)
-                            > (mlen_offset + end).min(MAX_BACKWARD_DISTANCE as usize);
+                            > (mlen_offset + end)
+                                .min(crate::brotli::window::max_backward_distance() as usize);
                         let adv = if is_dict {
                             let global_pos = mlen_offset + end;
-                            let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                            let max_dist = (global_pos as u32)
+                                .min(crate::brotli::window::max_backward_distance());
                             let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
                             match dictionary_lookup(
                                 &mut tmp,
@@ -3718,7 +3774,8 @@ fn zopfli_iterative_parse(
                     }
                     let advance = if is_dict {
                         let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
-                        let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                        let max_dist =
+                            (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                         match dictionary_lookup(
                             &mut tmp,
                             cmd.copy_len,
@@ -3782,7 +3839,8 @@ fn zopfli_iterative_parse(
                 if let Some(hd) = hint_dist_ref {
                     let d = hd[pos.min(hd.len() - 1)];
                     let global_pos = mlen_offset + pos;
-                    let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                    let max_dist =
+                        (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                     if d > 0 && d <= max_dist {
                         let src_global = global_pos - d as usize;
                         let l = mf.match_len_between(
@@ -3888,7 +3946,8 @@ fn zopfli_iterative_parse(
                 // length, which differs from copy_len (the pre-transform
                 // word length) — same rule the decoder applies.
                 let copy_start = (mlen_offset + pos).min(usize::MAX);
-                let max_dist = (copy_start as u32).min(MAX_BACKWARD_DISTANCE);
+                let max_dist =
+                    (copy_start as u32).min(crate::brotli::window::max_backward_distance());
                 let advance = if c.distance > max_dist {
                     let mut scratch = Vec::new();
                     match crate::brotli::dictionary::dictionary_lookup(
@@ -3980,7 +4039,7 @@ fn iterative_optimal_parse_with_iters(
     let mut best_score = score_commands(&best_commands, input, mlen_offset);
 
     let config = crate::codecs::HashChainConfig {
-        dict_size: MAX_BACKWARD_DISTANCE,
+        dict_size: crate::brotli::window::max_backward_distance(),
         min_match: MIN_MATCH,
         max_chain_length: mf_max_chain(mf),
         nice_match: mf_nice_match(mf),
@@ -4071,7 +4130,8 @@ fn iterative_optimal_parse_with_iters(
                     }
                     let advance = if is_dict {
                         let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
-                        let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                        let max_dist =
+                            (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                         match dictionary_lookup(
                             &mut tmp,
                             cmd.copy_len,
@@ -4125,11 +4185,12 @@ fn extract_literals(commands: &[Command], input: &[u8], mlen_offset: usize) -> V
         let end = cur + cmd.insert_len as usize;
         out.extend_from_slice(&input[cur..end]);
         let advance = if cmd.copy_len > 0 {
-            let is_dict =
-                (cmd.distance as usize) > (mlen_offset + end).min(MAX_BACKWARD_DISTANCE as usize);
+            let is_dict = (cmd.distance as usize)
+                > (mlen_offset + end).min(crate::brotli::window::max_backward_distance() as usize);
             if is_dict {
                 let global_pos = mlen_offset + end;
-                let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                let max_dist =
+                    (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                 let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
                 match dictionary_lookup(&mut tmp, cmd.copy_len, cmd.distance as i32, max_dist) {
                     Some(()) => tmp.len(),
@@ -4358,7 +4419,8 @@ fn exact_emission_bits(
             }
             if cmd.copy_len > 0 {
                 let is_dict = (cmd.distance as usize)
-                    > (mlen_offset + out_pos).min(MAX_BACKWARD_DISTANCE as usize);
+                    > (mlen_offset + out_pos)
+                        .min(crate::brotli::window::max_backward_distance() as usize);
                 let adv = if is_dict {
                     cmd.copy_len as usize
                 } else {
@@ -4457,11 +4519,12 @@ fn score_commands_adaptive(commands: &[Command], input: &[u8], mlen_offset: usiz
                 cmd_extra_bits +=
                     u64::from(e.insert_len_extra_bits) + u64::from(e.copy_len_extra_bits);
             }
-            let is_dict =
-                (cmd.distance as usize) > (mlen_offset + end).min(MAX_BACKWARD_DISTANCE as usize);
+            let is_dict = (cmd.distance as usize)
+                > (mlen_offset + end).min(crate::brotli::window::max_backward_distance() as usize);
             if is_dict {
                 let global_pos = mlen_offset + end;
-                let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                let max_dist =
+                    (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                 let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
                 match dictionary_lookup(&mut tmp, cmd.copy_len, cmd.distance as i32, max_dist) {
                     Some(()) => tmp.len(),
@@ -4526,7 +4589,8 @@ fn score_commands_adaptive(commands: &[Command], input: &[u8], mlen_offset: usiz
         output_pos += cmd.insert_len as usize;
         let is_dict_ref = cmd.copy_len > 0
             && (cmd.distance as usize)
-                > (mlen_offset + output_pos).min(MAX_BACKWARD_DISTANCE as usize);
+                > (mlen_offset + output_pos)
+                    .min(crate::brotli::window::max_backward_distance() as usize);
         let can_use_implicit = cmd.copy_len > 0
             && !is_dict_ref
             && explicit_copies_remaining == 0
@@ -4561,7 +4625,8 @@ fn score_commands_adaptive(commands: &[Command], input: &[u8], mlen_offset: usiz
             }
             output_pos += if is_dict_ref {
                 let global_pos = mlen_offset + output_pos;
-                let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                let max_dist =
+                    (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                 let mut tmp = Vec::with_capacity(cmd.copy_len as usize);
                 match dictionary_lookup(&mut tmp, cmd.copy_len, cmd.distance as i32, max_dist) {
                     Some(()) => tmp.len(),
@@ -4616,11 +4681,12 @@ fn score_commands(commands: &[Command], input: &[u8], mlen_offset: usize) -> u64
         }
         let adv = if cmd.copy_len > 0 {
             cmd_count += 1;
-            let is_dict =
-                (cmd.distance as usize) > (mlen_offset + end).min(MAX_BACKWARD_DISTANCE as usize);
+            let is_dict = (cmd.distance as usize)
+                > (mlen_offset + end).min(crate::brotli::window::max_backward_distance() as usize);
             if is_dict {
                 let global_pos = mlen_offset + end;
-                let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                let max_dist =
+                    (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                 let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
                 match dictionary_lookup(&mut tmp, cmd.copy_len, cmd.distance as i32, max_dist) {
                     Some(()) => tmp.len(),
@@ -4649,7 +4715,8 @@ fn score_commands(commands: &[Command], input: &[u8], mlen_offset: usize) -> u64
             cur2 = end
                 + if cmd.copy_len > 0 {
                     let is_dict = (cmd.distance as usize)
-                        > (mlen_offset + end).min(MAX_BACKWARD_DISTANCE as usize);
+                        > (mlen_offset + end)
+                            .min(crate::brotli::window::max_backward_distance() as usize);
                     if is_dict {
                         cmd.copy_len as usize
                     } else {
@@ -4677,8 +4744,8 @@ fn score_commands(commands: &[Command], input: &[u8], mlen_offset: usize) -> u64
     for cmd in commands {
         cur2 += cmd.insert_len as usize;
         if cmd.copy_len > 0 {
-            let is_dict =
-                (cmd.distance as usize) > (mlen_offset + cur2).min(MAX_BACKWARD_DISTANCE as usize);
+            let is_dict = (cmd.distance as usize)
+                > (mlen_offset + cur2).min(crate::brotli::window::max_backward_distance() as usize);
             if is_dict {
                 rep.on_dict_reference(false);
                 dist_bits += 14;
@@ -4692,7 +4759,8 @@ fn score_commands(commands: &[Command], input: &[u8], mlen_offset: usize) -> u64
             }
             cur2 += if is_dict {
                 let global_pos = mlen_offset + cur2;
-                let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+                let max_dist =
+                    (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                 let mut tmp = Vec::with_capacity(cmd.copy_len as usize);
                 match dictionary_lookup(&mut tmp, cmd.copy_len, cmd.distance as i32, max_dist) {
                     Some(()) => tmp.len(),
@@ -4758,7 +4826,7 @@ fn two_pass_parse(
     for pos in 0..limit {
         mf.advance();
         let global_pos = mlen_offset + pos;
-        let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+        let max_dist = (global_pos as u32).min(crate::brotli::window::max_backward_distance());
 
         if let Some(m) = mf.find_match(pos) {
             if m.distance > 0 && m.distance <= max_dist && m.length >= MIN_MATCH {
@@ -4843,7 +4911,7 @@ fn parse_input(input: &[u8]) -> Vec<Command> {
     let is_text = is_text_like(input);
     let (max_chain, nice_match, _, _, _, hash_log) = brotli_quality_config(11, is_text);
     let config = crate::codecs::HashChainConfig {
-        dict_size: MAX_BACKWARD_DISTANCE,
+        dict_size: crate::brotli::window::max_backward_distance(),
         min_match: MIN_MATCH,
         max_chain_length: max_chain,
         nice_match,
@@ -4965,7 +5033,7 @@ pub(crate) fn build_greedy_bank(
     if hash5 {
         bank.enable_hash5();
     }
-    bank.set_max_distance(MAX_BACKWARD_DISTANCE);
+    bank.set_max_distance(crate::brotli::window::max_backward_distance());
     Some(bank)
 }
 
@@ -5137,7 +5205,7 @@ fn parse_input_with_offset_impl(
         use_dict_base && !disable_dict && !probe_no_dict && (quality >= 8 || is_text_input);
 
     let _config = crate::codecs::HashChainConfig {
-        dict_size: MAX_BACKWARD_DISTANCE,
+        dict_size: crate::brotli::window::max_backward_distance(),
         min_match: MIN_MATCH,
         max_chain_length: max_chain,
         nice_match,
@@ -5230,8 +5298,20 @@ fn parse_input_with_offset_impl(
         // measured writer IS the metablock (winner-emission reuse).
         // BROTLI_NO_BTOPT restores the plain reference parse.
         let mut tree = crate::codecs::BinaryTreeMatchFinder::new(input);
-        let (num_matches, matches) =
+        let (mut num_matches, mut matches) =
             crate::brotli::encoder::zopfli_hq::collect_matches(input, &mut tree, quality);
+        if crate::brotli::window::large_window() && mlen_offset > 0 {
+            let augmented = crate::brotli::encoder::zopfli_hq::augment_history_matches(
+                input,
+                mf,
+                mf_base,
+                mlen_offset,
+                num_matches,
+                matches,
+            );
+            num_matches = augmented.0;
+            matches = augmented.1;
+        }
         // Upstream's hq match collection always probes the static
         // dictionary (`FindAllMatchesH10` runs `BrotliFindAllStatic
         // DictionaryMatches` at every position), so the base parse
@@ -5241,6 +5321,7 @@ fn parse_input_with_offset_impl(
         // bytes against the reference.)
         let hq = crate::brotli::encoder::zopfli_hq::parse_hq_with(
             input,
+            history,
             quality,
             mlen_offset,
             &num_matches,
@@ -5420,6 +5501,7 @@ fn parse_input_with_offset_impl(
         if quality >= 11 && dict_dense && !env_flag!("BROTLI_NO_DICTCAND") {
             let hq_d = crate::brotli::encoder::zopfli_hq::parse_hq_with(
                 input,
+                history,
                 quality,
                 mlen_offset,
                 &num_matches,
@@ -5653,7 +5735,7 @@ fn parse_input_with_offset_impl(
     while pos < n {
         // Global output position (across metablocks) for max_distance.
         let global_pos = mlen_offset + pos;
-        let max_dist = (global_pos as u32).min(MAX_BACKWARD_DISTANCE);
+        let max_dist = (global_pos as u32).min(crate::brotli::window::max_backward_distance());
         let mut bank_hit_score = 0u64;
 
         let lz77 = if pos + MIN_MATCH as usize <= n {
@@ -5902,7 +5984,8 @@ fn parse_input_with_offset_impl(
                     } else if advance_len < nice_match {
                         let next_pos = pos + 1;
                         let next_global = mlen_offset + next_pos;
-                        let next_max = (next_global as u32).min(MAX_BACKWARD_DISTANCE);
+                        let next_max = (next_global as u32)
+                            .min(crate::brotli::window::max_backward_distance());
 
                         let next_lz77 = if next_pos + MIN_MATCH as usize <= n {
                             mf.find_match_capped(to_g(next_pos), 48.min(mf.max_chain_length()))
@@ -5933,8 +6016,8 @@ fn parse_input_with_offset_impl(
                                 if lazy2 && next_len < nice_match && pos + 2 < n {
                                     let next2_pos = pos + 2;
                                     let next2_global = mlen_offset + next2_pos;
-                                    let next2_max =
-                                        (next2_global as u32).min(MAX_BACKWARD_DISTANCE);
+                                    let next2_max = (next2_global as u32)
+                                        .min(crate::brotli::window::max_backward_distance());
                                     let next2_best_len: Option<u32> =
                                         if next2_pos + MIN_MATCH as usize <= n {
                                             mf.find_match_capped(to_g(next2_pos), 8)

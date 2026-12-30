@@ -153,6 +153,9 @@ impl<'a> BitReader<'a> {
 pub struct FrameHeader {
     /// Window size in bytes (2^`window_bits`).
     pub window_bits: u8,
+    /// True when the frame uses the RFC 7932 large-window extension
+    /// (14-bit WBITS header, WBITS 25..=30, large distance alphabet).
+    pub large_window: bool,
     /// True if `ISLAST` was set on the (single) metablock — Phase A
     /// parses one metablock at a time so this lives in the frame
     /// header for simplicity.
@@ -163,12 +166,13 @@ pub struct FrameHeader {
 ///
 /// Returns the parsed header and the bit position past the header.
 ///
-/// The frame header is variable-width (1, 4, or 7 bits) per RFC 7932 §9.1:
+/// The frame header is variable-width (1, 4, 7, or 14 bits) per RFC 7932 §9.1:
 /// - bit 0 = 0 → `window_bits` = 16
 /// - bit 0 = 1, NBL (3 bits) > 0 → `window_bits` = 17 + NBL (so 18..24)
-/// - bit 0 = 1, NBL = 0, N2 (3 bits) > 0 → `window_bits` = 8 + N2 (large-window extension, 9..15)
-/// - bit 0 = 1, NBL = 0, N2 = 0 → `window_bits` = 17
-/// - bit 0 = 1, NBL = 0, N2 = 1 + `large_window` flag → future extension
+/// - bit 0 = 1, NBL = 0, N2 (3 bits) = 0 → `window_bits` = 17
+/// - bit 0 = 1, NBL = 0, N2 = 2..7 → `window_bits` = 8 + N2 (10..15)
+/// - bit 0 = 1, NBL = 0, N2 = 1 → large-window marker: a zero bit then
+///   a 6-bit WBITS (10..=30) and `large_window = true`
 ///
 /// # Errors
 ///
@@ -187,6 +191,7 @@ pub fn parse_frame_header(
     br.set_bit_pos(bit_pos);
 
     let wbits_raw = br.read_bits(1);
+    let mut large_window = false;
     let wbits = if wbits_raw == 0 {
         16u8
     } else {
@@ -195,23 +200,35 @@ pub fn parse_frame_header(
         if nbl_u8 != 0 {
             17 + nbl_u8
         } else {
-            // NBL=0: read N2 (3 bits) for the large-window extension.
+            // NBL=0: read N2 (3 bits). N2=1 is the large-window marker
+            // (one zero bit, then the 6-bit WBITS).
             let n2 = br.read_bits(3);
             let n2_u8 = u8::try_from(n2).map_err(|_| "n2 overflow")?;
-            if n2_u8 != 0 {
+            if n2_u8 == 1 {
+                if br.read_bits(1) != 0 {
+                    return Err("invalid large-window header bit");
+                }
+                let large_bits = br.read_bits(6) as u8;
+                if !(10..=30).contains(&large_bits) {
+                    return Err("large window size out of range");
+                }
+                large_window = true;
+                large_bits
+            } else if n2_u8 != 0 {
                 8 + n2_u8
             } else {
                 17
             }
         }
     };
-    if !(MIN_WINDOW_BITS..=MAX_WINDOW_BITS).contains(&wbits) && !(9..=15).contains(&wbits) {
+    if !large_window && !(MIN_WINDOW_BITS..=24).contains(&wbits) {
         return Err("window size out of range");
     }
 
     Ok((
         FrameHeader {
             window_bits: wbits,
+            large_window,
             is_last: false,
         },
         br.bit_pos(),
@@ -794,10 +811,11 @@ fn read_simple_form(
 ) -> Result<(HuffmanTable, usize), &'static str> {
     let nsym = br.read_bits(2) + 1;
     let bits_per_sym = ceil_log2(alphabet_size as u32);
-    // Alphabet ≤ 704 (commands); a stack buffer avoids a heap
-    // allocation per simple-form table — these are common (distance
-    // and command trees with few distinct symbols).
-    let mut stack_lengths = [0u8; 704];
+    // Alphabet ≤ 1128 (704 command symbols; 1128 for the largest
+    // large-window distance alphabet at NPOSTFIX=3, NDIRECT=120). A
+    // stack buffer avoids a heap allocation per simple-form table —
+    // these are common (distance and command trees with few symbols).
+    let mut stack_lengths = [0u8; 1152];
     debug_assert!(alphabet_size <= stack_lengths.len());
     let lengths = &mut stack_lengths[..alphabet_size];
     lengths.fill(0);
@@ -1169,7 +1187,8 @@ pub fn decode(compressed: &[u8]) -> Result<Vec<u8>, &'static str> {
     // Per upstream brotli (`kBrotliWindowGap = 16`): max_backward_distance =
     // (1 << WBITS) - 16. Distances larger than this refer to the static
     // dictionary.
-    let max_backward_distance: u32 = (1u32 << frame.window_bits).saturating_sub(16);
+    let max_backward_distance: u32 = ((1u64 << frame.window_bits) - 16) as u32;
+    let large_window = frame.large_window;
     let mut output = Vec::new();
     // Literal context p1/p2 carry across metablocks (upstream keeps one
     // ring buffer; the context of a metablock's first literals is
@@ -1222,6 +1241,7 @@ pub fn decode(compressed: &[u8]) -> Result<Vec<u8>, &'static str> {
                 mb.mlen as usize,
                 output_base,
                 max_backward_distance,
+                large_window,
                 &output,
                 lit_ctx,
                 &mut dist_rb,
@@ -1260,6 +1280,7 @@ fn decode_compressed_metablock(
     mlen: usize,
     output_base: usize,
     max_backward_distance: u32,
+    large_window: bool,
     prior_output: &[u8],
     ctx_in: (u8, u8),
     dist_rb: &mut [u32; 4],
@@ -1285,6 +1306,7 @@ fn decode_compressed_metablock(
             None,
             output_base,
             max_backward_distance,
+            large_window,
             prior_output,
             ctx_in,
             dist_rb,
@@ -1303,6 +1325,7 @@ fn decode_compressed_metablock(
             None,
             output_base,
             max_backward_distance,
+            large_window,
             prior_output,
             ctx_in,
             dist_rb,
@@ -1321,6 +1344,7 @@ fn decode_compressed_metablock(
             Some(nbltypesd),
             output_base,
             max_backward_distance,
+            large_window,
             prior_output,
             ctx_in,
             dist_rb,
@@ -1370,6 +1394,7 @@ fn decode_compressed_metablock(
             None,
             output_base,
             max_backward_distance,
+            large_window,
             prior_output,
             ctx_in,
             dist_rb,
@@ -1392,6 +1417,7 @@ fn decode_compressed_metablock(
             Some(ntreesd),
             output_base,
             max_backward_distance,
+            large_window,
             prior_output,
             ctx_in,
             dist_rb,
@@ -1414,7 +1440,11 @@ fn decode_compressed_metablock(
     //   alphabet_size = NUM_DISTANCE_SHORT_CODES + NDIRECT + (48 << NPOSTFIX)
     //                = (16 + NDIRECT) + (48 << NPOSTFIX).
     let num_direct_distance_codes = 16u32 + ndirect as u32;
-    let dist_alphabet_size = num_direct_distance_codes as usize + (48usize << npostfix);
+    let dist_alphabet_size = if large_window {
+        num_direct_distance_codes as usize + (124usize << npostfix)
+    } else {
+        num_direct_distance_codes as usize + (48usize << npostfix)
+    };
     let (dist_table, p) = read_huffman_table(data, br.bit_pos(), dist_alphabet_size)?;
     br.set_bit_pos(p);
 
@@ -1750,6 +1780,48 @@ mod tests {
         let data = [0x21u8, 0u8];
         let (hdr, _) = parse_frame_header(&data, 0).expect("parse");
         assert_eq!(hdr.window_bits, 10);
+    }
+
+    #[test]
+    fn parse_frame_header_large_window() {
+        // 14-bit large-window header: marker 0x11 (bit0=1, NBL=0, N2=1,
+        // flag=0), then 6-bit WBITS in bits 8..13.
+        for wbits in [10u8, 25, 26, 30] {
+            let raw = 0x11u16 | (u16::from(wbits) << 8);
+            let data = raw.to_le_bytes();
+            let (hdr, bits) = parse_frame_header(&data, 0).expect("parse large");
+            assert_eq!(hdr.window_bits, wbits);
+            assert!(hdr.large_window);
+            assert_eq!(bits, 14);
+        }
+        // Reserved flag bit set → rejected.
+        let bad = (0x91u16 | (26u16 << 8)).to_le_bytes();
+        assert!(parse_frame_header(&bad, 0).is_err());
+        // WBITS below 10 / above 30 → rejected.
+        for bad_w in [9u8, 31] {
+            let raw = 0x11u16 | (u16::from(bad_w) << 8);
+            assert!(parse_frame_header(&raw.to_le_bytes(), 0).is_err());
+        }
+    }
+
+    #[test]
+    fn decodes_reference_large_window_stream() {
+        // brotli 1.2.1 -q 11 --large_window=26 over 80 copies of the
+        // sentence below (82 bytes; first byte 0x11 / WBITS 26).
+        let input = b"the quick brown fox jumps over the lazy dog; package payload 0123456789.\n"
+            .repeat(80);
+        let reference: &[u8] = &[
+            0x11, 0x5a, 0x3c, 0x5b, 0xa0, 0x72, 0x26, 0xd8, 0xb1, 0x90, 0xa9, 0xc1, 0x91, 0x4f,
+            0xde, 0xb5, 0x43, 0xb4, 0xbf, 0xb1, 0xcd, 0xff, 0x4a, 0x82, 0x20, 0x18, 0xa1, 0x90,
+            0x61, 0x68, 0x6f, 0x0d, 0xb2, 0x33, 0x97, 0x17, 0x1c, 0x72, 0xe0, 0x70, 0xc0, 0xa0,
+            0x2d, 0x4c, 0x3c, 0x73, 0x0e, 0x76, 0xc0, 0xde, 0xcb, 0x72, 0x79, 0x2e, 0x9d, 0x5e,
+            0x43, 0x14, 0xb1, 0xe3, 0xcb, 0xc0, 0xa3, 0xdf, 0xe5, 0x5f, 0x3f, 0x1b, 0x29, 0xd9,
+            0x5e, 0xac, 0x6e, 0x90, 0x03, 0x00, 0x12, 0x8b, 0x9a, 0x47, 0x16, 0x30,
+        ];
+        let (hdr, _) = parse_frame_header(reference, 0).expect("header");
+        assert_eq!(hdr.window_bits, 26);
+        assert!(hdr.large_window);
+        assert_eq!(decode(reference).expect("decode"), input);
     }
 
     #[test]

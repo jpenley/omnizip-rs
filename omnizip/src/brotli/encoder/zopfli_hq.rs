@@ -83,6 +83,16 @@ const NUM_CMD_SYMBOLS: usize = 704;
 /// counts zero entries over this length, so using the 544-entry maximum
 /// instead would price unseen distance symbols differently.
 const DIST_MODEL_ALPHABET: usize = 16 + (24 << 1);
+/// Distance alphabet used by the cost model at the active window:
+/// 64 symbols for WBITS <= 24, or 74 (`BrotliCalculateDistanceCodeLimit`
+/// at `npostfix=0, ndirect=0` for large-window WBITS 25..=30).
+fn dist_model_alphabet() -> usize {
+    if crate::brotli::window::large_window() {
+        DIST_MODEL_ALPHABET + 10
+    } else {
+        DIST_MODEL_ALPHABET
+    }
+}
 const LONG_COPY_QUICK_STEP: usize = 16384;
 /// MAX_ZOPFLI_LEN_QUALITY_10 / _11 (quality.h).
 const MAX_ZOPFLI_LEN: [usize; 2] = [150, 325];
@@ -596,7 +606,7 @@ impl CostModel {
         for (i, c) in cost_cmd.iter_mut().enumerate() {
             *c = fast_log2(11 + i) as f32;
         }
-        let mut cost_dist = vec![0.0f32; DIST_MODEL_ALPHABET];
+        let mut cost_dist = vec![0.0f32; dist_model_alphabet()];
         for (i, c) in cost_dist.iter_mut().enumerate() {
             *c = fast_log2(20 + i) as f32;
         }
@@ -620,7 +630,8 @@ impl CostModel {
         let n = data.len();
         let mut hist_literal = [0u32; 256];
         let mut hist_cmd = [0u32; NUM_CMD_SYMBOLS];
-        let mut hist_dist = [0u32; DIST_MODEL_ALPHABET];
+        let dist_alpha = dist_model_alphabet();
+        let mut hist_dist = vec![0u32; dist_alpha];
         let mut pos = 0usize;
         for cmd in commands {
             let ins = cmd.insert_len as usize;
@@ -637,11 +648,11 @@ impl CostModel {
             if copy > 0 {
                 let is_dict = (cmd.distance as usize)
                     > (mlen_offset + pos)
-                        .min(crate::brotli::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize);
+                        .min(crate::brotli::window::max_backward_distance() as usize);
                 let advance = if is_dict {
                     let global_pos = mlen_offset + pos;
-                    let max_dist = (global_pos as u32)
-                        .min(crate::brotli::from_spec_encoder::MAX_BACKWARD_DISTANCE);
+                    let max_dist =
+                        (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                     let mut tmp = Vec::with_capacity(copy + 8);
                     match crate::brotli::dictionary::dictionary_lookup(
                         &mut tmp,
@@ -661,7 +672,11 @@ impl CostModel {
                 break;
             }
         }
-        let dist_cfg = crate::brotli::encoder::distance_config::DistanceConfig::new(0, 0);
+        let dist_cfg = crate::brotli::encoder::distance_config::DistanceConfig::new_for_window(
+            0,
+            0,
+            crate::brotli::window::large_window(),
+        );
         if let Some(stream) = crate::brotli::from_spec_encoder::build_symbol_stream(
             commands,
             data,
@@ -675,7 +690,7 @@ impl CostModel {
             }
             for &ds in &stream.dist_symbols {
                 let s = ds as usize;
-                if s < DIST_MODEL_ALPHABET {
+                if s < dist_alpha {
                     hist_dist[s] += 1;
                 }
             }
@@ -684,7 +699,7 @@ impl CostModel {
         set_cost(&hist_literal, true, &mut cost_literal);
         let mut cost_cmd = vec![0.0f32; NUM_CMD_SYMBOLS];
         set_cost(&hist_cmd, false, &mut cost_cmd);
-        let mut cost_dist = vec![0.0f32; DIST_MODEL_ALPHABET];
+        let mut cost_dist = vec![0.0f32; dist_alpha];
         set_cost(&hist_dist, false, &mut cost_dist);
         let mut min_cost_cmd = K_INFINITY;
         for &c in cost_cmd.iter() {
@@ -723,7 +738,8 @@ impl CostModel {
         let block_len = block_data.len();
         let mut hist_literal = [0u32; 256];
         let mut hist_cmd = [0u32; NUM_CMD_SYMBOLS];
-        let mut hist_dist = [0u32; DIST_MODEL_ALPHABET];
+        let dist_alpha = dist_model_alphabet();
+        let mut hist_dist = vec![0u32; dist_alpha];
         let mut cursor = lit_start;
         for cmd in commands {
             let ins = cmd.insert_len as usize;
@@ -750,7 +766,7 @@ impl CostModel {
                 } else {
                     long_dist_symbol(cmd.distance)
                 };
-                if distcode < DIST_MODEL_ALPHABET {
+                if distcode < dist_alpha {
                     hist_dist[distcode] += 1;
                 }
             }
@@ -759,8 +775,8 @@ impl CostModel {
                 // (a transform can omit or affix bytes); our Command
                 // stores the word length there.
                 let global_pos = mlen_offset + cursor;
-                let max_dist = (global_pos as u32)
-                    .min(crate::brotli::from_spec_encoder::MAX_BACKWARD_DISTANCE);
+                let max_dist =
+                    (global_pos as u32).min(crate::brotli::window::max_backward_distance());
                 let is_dict = (cmd.distance as usize) > max_dist as usize;
                 let advance = if is_dict {
                     let mut tmp = Vec::with_capacity(cmd.copy_len as usize + 8);
@@ -783,7 +799,7 @@ impl CostModel {
         set_cost(&hist_literal, true, &mut cost_literal);
         let mut cost_cmd = vec![0.0f32; NUM_CMD_SYMBOLS];
         set_cost(&hist_cmd, false, &mut cost_cmd);
-        let mut cost_dist = vec![0.0f32; DIST_MODEL_ALPHABET];
+        let mut cost_dist = vec![0.0f32; dist_alpha];
         set_cost(&hist_dist, false, &mut cost_dist);
         let mut min_cost_cmd = K_INFINITY;
         for &c in cost_cmd.iter() {
@@ -1068,8 +1084,8 @@ pub(crate) fn collect_matches(
     quality: i32,
 ) -> (Vec<u32>, Vec<(u32, u32)>) {
     let n = data.len();
-    let max_backward_limit = crate::brotli::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize;
-    let window_mask = (1usize << crate::brotli::from_spec_encoder::WINDOW_BITS) - 1;
+    let max_backward_limit = crate::brotli::window::max_backward_distance() as usize;
+    let window_mask = (1usize << crate::brotli::window::window_bits()) - 1;
     let mut num_matches = vec![0u32; n];
     let mut matches: Vec<(u32, u32)> = Vec::new();
     let mut cur: Vec<crate::codecs::Lz77Match> = Vec::new();
@@ -1233,7 +1249,7 @@ fn compute_distance_shortcut(pos: usize, pos_base: usize, nodes: &[Node], gap: u
     // end position is block-global (`block_start + pos`, plus any
     // stream offset carried in `pos_base`).
     if dist + c_len <= pos_base + pos + gap
-        && dist <= crate::brotli::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize + gap
+        && dist <= crate::brotli::window::max_backward_distance() as usize + gap
         && node.dist_code() > 0
     {
         pos as u32
@@ -1310,6 +1326,7 @@ fn match_len_fast(data: &[u8], a: usize, b: usize, limit: usize) -> usize {
 /// H10 match list. Returns the longest relaxed copy length.
 #[allow(clippy::too_many_arguments)]
 fn update_nodes(
+    data_offset: usize,
     base: usize,
     pos_base: usize,
     pos: usize,
@@ -1328,7 +1345,7 @@ fn update_nodes(
     work: &mut [u64; 3],
 ) -> usize {
     let max_len = block_len - pos;
-    let cur_ix = base + pos;
+    let cur_ix = data_offset + base + pos;
     let mut result = 0usize;
 
     // EvaluateNode.
@@ -1547,8 +1564,8 @@ fn create_commands_block(
             *last_insert_len = 0;
             first = false;
         }
-        let dictionary_start = (mlen_offset + base + pos)
-            .min(crate::brotli::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize);
+        let dictionary_start =
+            (mlen_offset + base + pos).min(crate::brotli::window::max_backward_distance() as usize);
         let is_dict = (distance as usize) > dictionary_start;
         let dist_code_val: u32 = if (1..=16).contains(&sc) {
             sc - 1
@@ -1622,7 +1639,7 @@ fn extend_last_command(
     }
     let last_copy_len = last.copy_len as usize;
     let last_processed_pos = block_start.saturating_sub(last_copy_len);
-    let max_backward_distance = crate::brotli::from_spec_encoder::MAX_BACKWARD_DISTANCE as usize;
+    let max_backward_distance = crate::brotli::window::max_backward_distance() as usize;
     let max_distance = last_processed_pos.min(max_backward_distance);
     if dist_cache[0] <= 0 {
         return;
@@ -1655,7 +1672,7 @@ pub fn parse_hq(input: &[u8], quality: i32) -> Vec<Command> {
     }
     let mut tree = crate::codecs::BinaryTreeMatchFinder::new(input);
     let (num_matches, matches) = collect_matches(input, &mut tree, quality);
-    parse_hq_with(input, quality, 0, &num_matches, &matches, false)
+    parse_hq_with(input, &[], quality, 0, &num_matches, &matches, false)
 }
 
 /// Collection-sharing variant used by the q10/11 routing (the btopt
@@ -1696,8 +1713,8 @@ fn collect_dict_candidates(
             maxlen,
             &mut buf,
         ) {
-            let base = ((mlen_offset + pos) as u32)
-                .min(crate::brotli::from_spec_encoder::MAX_BACKWARD_DISTANCE);
+            let base =
+                ((mlen_offset + pos) as u32).min(crate::brotli::window::max_backward_distance());
             for l in minlen..=maxlen {
                 let m = buf[l];
                 if m != u32::MAX {
@@ -1714,6 +1731,7 @@ fn collect_dict_candidates(
 
 pub(crate) fn parse_hq_with(
     input: &[u8],
+    history: &[u8],
     quality: i32,
     mlen_offset: usize,
     num_matches: &[u32],
@@ -1724,6 +1742,16 @@ pub(crate) fn parse_hq_with(
     if n < 8 {
         return Vec::new();
     }
+    // Combined `history ++ input` view for rep-code relaxation into the
+    // preset window; empty history keeps the zero-copy `input` slice.
+    let window_storage;
+    let window: &[u8] = if history.is_empty() {
+        input
+    } else {
+        window_storage = [history, input].concat();
+        &window_storage
+    };
+    let data_offset = history.len();
     let tier = if quality >= 11 { 1 } else { 0 };
     let max_zopfli_len = MAX_ZOPFLI_LEN[tier];
     let max_candidates = MAX_ZOPFLI_CANDIDATES[tier];
@@ -1827,11 +1855,12 @@ pub(crate) fn parse_hq_with(
                     eprintln!("HQAT pos={mi} matches={:?}", &matches[mstart..mend]);
                 }
                 let skip = update_nodes(
+                    data_offset,
                     bstart,
                     pos_base,
                     i,
                     block_len,
-                    input,
+                    window,
                     &mut nodes,
                     &mut queue,
                     &model,
@@ -1905,6 +1934,56 @@ pub(crate) fn parse_hq_with(
     }
     let _ = max_block;
     commands
+}
+
+/// Merge full-window far matches from the shared hash-chain finder
+/// into the chunk-local H10 match lists. For every chunk position the
+/// finder is queried at its global stream position (the caller has
+/// primed the finder through the preceding window); a far match is
+/// appended only when it is longer than the local match list's longest
+/// entry, keeping each per-position list sorted by length. Finder
+/// positions are advanced sequentially so the chain stays complete for
+/// later positions/chunks.
+pub(crate) fn augment_history_matches(
+    input: &[u8],
+    mf: &mut crate::codecs::HashChainMatchFinder,
+    mf_base: usize,
+    mlen_offset: usize,
+    num_matches: Vec<u32>,
+    matches: Vec<(u32, u32)>,
+) -> (Vec<u32>, Vec<(u32, u32)>) {
+    let n = input.len();
+    let base_in_mf = mlen_offset.saturating_sub(mf_base);
+    mf.prime_until(base_in_mf);
+    let mut far = vec![(0u32, 0u32); n];
+    for pos in 0..n {
+        let mf_pos = base_in_mf + pos;
+        if let Some(m) = mf.find_match(mf_pos) {
+            let len = m.length.min((n - pos) as u32);
+            if len >= 4 && m.distance > 0 {
+                far[pos] = (m.distance, len);
+            }
+        }
+        let _ = mf.advance();
+    }
+    let mut new_num = vec![0u32; n];
+    let mut new_matches: Vec<(u32, u32)> = Vec::with_capacity(matches.len() + n / 4);
+    let mut off = 0usize;
+    for pos in 0..n {
+        let cnt = num_matches[pos] as usize;
+        let slice = &matches[off..off + cnt];
+        off += cnt;
+        new_matches.extend_from_slice(slice);
+        let mut total = cnt as u32;
+        let (dist, len) = far[pos];
+        let local_best = slice.last().map_or(0, |&(_, l)| l);
+        if len > local_best {
+            new_matches.push((dist, len));
+            total += 1;
+        }
+        new_num[pos] = total;
+    }
+    (new_num, new_matches)
 }
 
 #[cfg(test)]
