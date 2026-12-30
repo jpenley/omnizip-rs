@@ -1570,26 +1570,30 @@ fn encode_distance(distance: u32, cfg: &DistanceConfig) -> (u32, u32) {
     let postfix = adjusted & postfix_mask;
     let base = adjusted >> cfg.npostfix;
 
+    // Limits use u64 and run past the standard 24-bit distance range:
+    // large-window streams (WBITS 25..=30) encode distances above
+    // 2^24, including static-dictionary distances just past a window
+    // power of two (a 25+ bit extra field).
     let mut nbits: u32 = 1;
-    while nbits < 24 {
-        let limit_even = (4u32 << (nbits - 1)).saturating_sub(4) + (1u32 << nbits);
-        let limit_odd = (6u32 << (nbits - 1)).saturating_sub(4) + (1u32 << nbits);
+    while nbits < 32 {
+        let limit_even = (4u64 << (nbits - 1)).saturating_sub(4) + (1u64 << nbits);
+        let limit_odd = (6u64 << (nbits - 1)).saturating_sub(4) + (1u64 << nbits);
         let limit = limit_even.max(limit_odd);
-        if base < limit {
+        if u64::from(base) < limit {
             break;
         }
         nbits += 1;
     }
-    let even_offset = (4u32 << (nbits - 1)).saturating_sub(4);
-    let odd_offset = (6u32 << (nbits - 1)).saturating_sub(4);
-    let (odd_bit, bucket_base) = if base >= odd_offset {
+    let even_offset = (4u64 << (nbits - 1)).saturating_sub(4);
+    let odd_offset = (6u64 << (nbits - 1)).saturating_sub(4);
+    let (odd_bit, bucket_base) = if u64::from(base) >= odd_offset {
         (1, odd_offset)
     } else {
         (0, even_offset)
     };
     let distval = (nbits - 1) * 2 + odd_bit;
     let sym = cfg.num_direct() + (distval << cfg.npostfix) + postfix;
-    let extra = base - bucket_base;
+    let extra = (u64::from(base) - bucket_base) as u32;
     (sym, extra)
 }
 
@@ -7543,6 +7547,76 @@ mod tests {
                 "distance {} round-trip failed: sym={}, extra={}",
                 d, sym, extra
             );
+        }
+    }
+
+    #[test]
+    fn large_window_distance_round_trips_in_decoder_formula() {
+        // Large-window distances cover the 25..=29 bit extra ranges
+        // (distances beyond the 24-bit standard maximum, including
+        // dictionary distances just above a window power of two).
+        let configs = [
+            DistanceConfig::new_for_window(0, 0, true),
+            DistanceConfig::new_for_window(0, 12, true),
+            DistanceConfig::new_for_window(1, 0, true),
+            DistanceConfig::new_for_window(2, 12, true),
+            DistanceConfig::new_for_window(3, 15, true),
+        ];
+        let distances = [
+            1u32,
+            2,
+            17,
+            1 << 16,
+            (1 << 24) - 1,
+            1 << 24,
+            (1 << 24) + 1,
+            (1 << 25) - 16,
+            1 << 25,
+            (1 << 25) + 13,
+            (1 << 26) - 16,
+            1 << 26,
+            (1 << 26) + 13,
+            1 << 27,
+            (1 << 28),
+            (1 << 29),
+            (1 << 30) - 16,
+            (1 << 30) - 16 + 135_000,
+        ];
+        for cfg in &configs {
+            let num_direct = cfg.num_direct();
+            let postfix_mask = (1i64 << cfg.npostfix) - 1;
+            for &d in &distances {
+                let (sym, extra) = encode_distance(d, cfg);
+                let (psym, pextra, pnbits) =
+                    crate::brotli::encoder::distance_config::prefix_encode_distance(d, cfg);
+                assert_eq!(
+                    (sym, extra),
+                    (psym, pextra),
+                    "encode_distance vs prefix_encode_distance d={d} np={} ndc={}",
+                    cfg.npostfix,
+                    cfg.ndirect_code
+                );
+                assert_eq!(distance_extra_bits(sym, cfg), pnbits);
+                if sym < num_direct {
+                    assert_eq!(sym - NUM_SHORT + 1, d);
+                    continue;
+                }
+                let distval = i64::from(sym - num_direct);
+                let postfix = distval & postfix_mask;
+                let distval = distval >> cfg.npostfix;
+                let nbits = ((distval >> 1) + 1) as u32;
+                let offset = (((distval & 1) + 2) << nbits) - 4;
+                let decoded = ((offset + i64::from(extra)) << cfg.npostfix)
+                    + postfix
+                    + i64::from(num_direct - NUM_SHORT + 1);
+                assert_eq!(
+                    decoded,
+                    i64::from(d),
+                    "distance {d} round-trip failed np={} ndc={}: sym={sym} extra={extra}",
+                    cfg.npostfix,
+                    cfg.ndirect_code
+                );
+            }
         }
     }
 
