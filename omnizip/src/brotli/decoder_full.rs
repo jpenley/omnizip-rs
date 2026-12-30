@@ -804,7 +804,7 @@ fn finish_metablock_decode(
 
     // ----- Huffman tree groups -----
     let t_dbg = std::env::var("BROTLI_DEC_TIMER").is_ok();
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Clock::now();
     let (lit_trees, p) = read_tree_group(data, br.bit_pos(), 256, ntreesl)?;
     br.set_bit_pos(p);
     let p_after_littrees = br.bit_pos();

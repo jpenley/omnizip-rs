@@ -29,6 +29,8 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
 
+mod clock;
+
 #[cfg(feature = "archive_core")]
 pub mod archive_core;
 #[cfg(feature = "blosc")]

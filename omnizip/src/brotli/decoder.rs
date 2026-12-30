@@ -752,7 +752,7 @@ pub fn read_huffman_table(
 ) -> Result<(HuffmanTable, usize), &'static str> {
     static HT_TIMER_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ht_timer = *HT_TIMER_ON.get_or_init(|| std::env::var("BROTLI_HT_STATS").is_ok());
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Clock::now();
     let mut br = BitReader::new(data);
     br.set_bit_pos(bit_pos);
 
@@ -910,7 +910,7 @@ fn read_complex_form(
     let cl_timer = *CL_TIMER_ON.get_or_init(|| {
         std::env::var("BROTLI_HT_STATS").is_ok() || std::env::var("BROTLI_TREE_SHAPES").is_ok()
     });
-    let tcl0 = std::time::Instant::now();
+    let tcl0 = crate::clock::Clock::now();
 
     let mut lengths = vec![0u8; alphabet_size];
     let mut i: usize = 0;
@@ -996,7 +996,7 @@ fn read_complex_form(
 
     // (n, ns_loop, ns_build): loop = symbol-length reading, build = from_lengths.
     let tcl = tcl0.elapsed();
-    let tbuild0 = std::time::Instant::now();
+    let tbuild0 = crate::clock::Clock::now();
     let table = HuffmanTable::from_lengths(&lengths);
     if cl_timer {
         CL_STATS.with(|c| {

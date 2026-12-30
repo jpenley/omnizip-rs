@@ -694,7 +694,7 @@ pub fn compress_with_quality(input: &[u8], quality: i32) -> Vec<u8> {
         while offset < input.len() {
             let end = (offset + chunk_size).min(input.len());
             let is_last = end == input.len();
-            let t0 = std::time::Instant::now();
+            let t0 = crate::clock::Clock::now();
             encode_huffman_chunk_with_shared_mf(
                 &mut bw,
                 input,
@@ -3322,7 +3322,7 @@ fn zopfli_iterative_parse(
     // cross-chunk matching). Pass 1b: light-config MF — a different
     // hash width orders candidates differently, which measurably changes
     // which rep chains the DP warms. Keep the better-scoring start.
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Clock::now();
     // H10 binary-tree candidates (BROTLI_TREE_MF): replaces the hash
     // chain's collection for pass 1a; the refinement's candidate cache
     // and rep0-hint merge flow unchanged from there.
@@ -3403,7 +3403,7 @@ fn zopfli_iterative_parse(
             max_match_length: zopfli_max_len(quality),
         };
         let mut mf_greedy = crate::codecs::HashChainMatchFinder::new(input, greedy_config);
-        let t = std::time::Instant::now();
+        let t = crate::clock::Clock::now();
         let greedy_commands = greedy_parse(input, &mut mf_greedy, mlen_offset);
         if env_flag!("BROTLI_STATS") {
             eprintln!("PHASE greedy: {:.1}s", t.elapsed().as_secs_f64());
@@ -3762,7 +3762,7 @@ fn zopfli_iterative_parse(
                 && !env_flag!("BROTLI_NO_SETCOST_D"),
         );
 
-        let t = std::time::Instant::now();
+        let t = crate::clock::Clock::now();
         // Reuse the pass-1 candidate collection (the collection walk
         // dominates refinement runtime) and append the hint distance —
         // the cross-chunk structural distance — at each position.

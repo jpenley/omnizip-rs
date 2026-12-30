@@ -18,7 +18,7 @@
 // irrelevant for a rate ESTIMATE (reporting only).
 #![allow(clippy::cast_precision_loss)]
 
-use std::time::Instant;
+use crate::clock::Clock;
 
 /// The operation being reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,11 +135,12 @@ where
 }
 
 /// Rate tracker with an exponential moving average — the `eta/`
-/// port. `Instant` feeds reporting only (never output decisions).
+/// port. [`Clock`] feeds reporting only (never output decisions; inert on
+/// bare wasm).
 #[derive(Debug)]
 pub struct ProgressTracker {
-    started: Instant,
-    last: Instant,
+    started: Clock,
+    last: Clock,
     total: u64,
     done: u64,
     /// EMA of bytes-per-second (alpha 0.2, seeded with the first
@@ -152,7 +153,7 @@ const EMA_ALPHA: f64 = 0.2;
 impl ProgressTracker {
     #[must_use]
     pub fn new(total: u64) -> Self {
-        let now = Instant::now();
+        let now = Clock::now();
         Self {
             started: now,
             last: now,
@@ -164,7 +165,7 @@ impl ProgressTracker {
 
     /// Record `done` units completed so far; updates the rate EMA.
     pub fn update(&mut self, done: u64) {
-        let now = Instant::now();
+        let now = Clock::now();
         let dt = now.duration_since(self.last).as_secs_f64();
         if dt > 0.0 && done > self.done {
             let inst = (done - self.done) as f64 / dt;
