@@ -621,13 +621,14 @@ pub fn compress_with_quality_and_window(input: &[u8], quality: i32, window_bits:
     // dispatch inside the chunk body handles every quality.
     if q >= 2 {
         // Shared MF path: one match finder over the full input.
-        // Large-window q10/11 uses the shared hash-chain finder as a
-        // full-window far-match source for the HQ parse: widen its hash
-        // to an 8-byte key (long-distance matches are long) and cap the
-        // chain walk so it stays a cheap supplement to the local H10
-        // tree. Standard-window configs are unchanged.
+        // Large-window q10/11 obtains history matches from the
+        // history-only seeded finder inside the HQ parse (see
+        // `zopfli_hq::augment_history_matches`), so this shared finder
+        // config only affects the non-HQ/experimental paths: keep the
+        // wide 8-byte key there as well. Standard-window configs are
+        // unchanged.
         let far_matcher = large_window && q >= 10;
-        let prime_before_chunk = q < 10 || far_matcher || env_flag!("BROTLI_ITERCAND");
+        let prime_before_chunk = q < 10 || env_flag!("BROTLI_ITERCAND");
         let mf_config = crate::codecs::HashChainConfig {
             dict_size: crate::brotli::window::max_backward_distance(),
             min_match: MIN_MATCH,
@@ -735,9 +736,6 @@ pub fn compress_with_quality_and_window(input: &[u8], quality: i32, window_bits:
         while offset < input.len() {
             let end = (offset + chunk_size).min(input.len());
             let is_last = end == input.len();
-            if far_matcher {
-                shared_mf.prime_until(offset);
-            }
             let t0 = crate::clock::Clock::now();
             encode_huffman_chunk_with_shared_mf(
                 &mut bw,
@@ -5307,9 +5305,8 @@ fn parse_input_with_offset_impl(
         if crate::brotli::window::large_window() && mlen_offset > 0 {
             let augmented = crate::brotli::encoder::zopfli_hq::augment_history_matches(
                 input,
-                mf,
-                mf_base,
-                mlen_offset,
+                history,
+                quality,
                 num_matches,
                 matches,
             );

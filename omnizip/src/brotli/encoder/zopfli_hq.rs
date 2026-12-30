@@ -1936,50 +1936,58 @@ pub(crate) fn parse_hq_with(
     commands
 }
 
-/// Merge full-window far matches from the shared hash-chain finder
-/// into the chunk-local H10 match lists. For every chunk position the
-/// finder is queried at its global stream position (the caller has
-/// primed the finder through the preceding window); a far match is
-/// appended only when it is longer than the local match list's longest
-/// entry, keeping each per-position list sorted by length. Finder
-/// positions are advanced sequentially so the chain stays complete for
-/// later positions/chunks.
+/// Merge full-window far matches from a history-only hash-chain finder
+/// into the chunk-local H10 match lists.
+///
+/// The finder is seeded with the chunk's preceding window (`history`)
+/// and never inserts chunk positions: every candidate comes from the
+/// previous metablocks, so the chain depth is not consumed by matches
+/// inside the current chunk (which the local H10 tree already covers
+/// with its improving-length ladder). For each position the chain walk
+/// records the improving-length ladder of history matches longer than
+/// the local best, appended in increasing-length order so the HQ DP
+/// sees the same candidate shape as the reference full-window H10 tree.
 pub(crate) fn augment_history_matches(
     input: &[u8],
-    mf: &mut crate::codecs::HashChainMatchFinder,
-    mf_base: usize,
-    mlen_offset: usize,
+    history: &[u8],
+    quality: i32,
     num_matches: Vec<u32>,
     matches: Vec<(u32, u32)>,
 ) -> (Vec<u32>, Vec<(u32, u32)>) {
     let n = input.len();
-    let base_in_mf = mlen_offset.saturating_sub(mf_base);
-    mf.prime_until(base_in_mf);
-    let mut far = vec![(0u32, 0u32); n];
-    for pos in 0..n {
-        let mf_pos = base_in_mf + pos;
-        if let Some(m) = mf.find_match(mf_pos) {
-            let len = m.length.min((n - pos) as u32);
-            if len >= 4 && m.distance > 0 {
-                far[pos] = (m.distance, len);
-            }
-        }
-        let _ = mf.advance();
-    }
+    let config = crate::codecs::HashChainConfig {
+        dict_size: crate::brotli::window::max_backward_distance(),
+        min_match: 4,
+        max_chain_length: 512,
+        nice_match: 325,
+        hash_log: 22,
+        hash_bytes: 8,
+        max_match_length: crate::brotli::from_spec_encoder::zopfli_max_len(quality),
+    };
+    let mf = crate::codecs::HashChainMatchFinder::new_seeded(history, input, config);
+    let max_len = config.max_match_length;
     let mut new_num = vec![0u32; n];
     let mut new_matches: Vec<(u32, u32)> = Vec::with_capacity(matches.len() + n / 4);
     let mut off = 0usize;
+    let mut ladder: Vec<(u32, u32)> = Vec::with_capacity(8);
     for pos in 0..n {
         let cnt = num_matches[pos] as usize;
         let slice = &matches[off..off + cnt];
         off += cnt;
         new_matches.extend_from_slice(slice);
         let mut total = cnt as u32;
-        let (dist, len) = far[pos];
         let local_best = slice.last().map_or(0, |&(_, l)| l);
-        if len > local_best {
-            new_matches.push((dist, len));
-            total += 1;
+        let cap = ((n - pos) as u32).min(max_len);
+        let start = local_best.max(3);
+        if start < cap {
+            ladder.clear();
+            mf.walk_chain_ladder(pos, cap, start, &mut ladder);
+            for &(len, dist) in &ladder {
+                if dist > 0 && len >= 4 {
+                    new_matches.push((dist, len));
+                    total += 1;
+                }
+            }
         }
         new_num[pos] = total;
     }
