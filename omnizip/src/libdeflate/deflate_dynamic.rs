@@ -28,6 +28,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::cast_possible_truncation)]
 
+use std::collections::VecDeque;
+
 use super::deflate_lz77::{
     collect_tokens_with, params_for_level, reverse_bits, Lz77Token, Lz77Tokenizer,
 };
@@ -43,12 +45,6 @@ const MAX_CL_CODE_LEN: u8 = 7;
 const CL_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
-
-/// Symbols per dynamic block — zlib's `lit_bufsize - 1` (16K default
-/// memLevel): each block gets its own Huffman tables, which matters
-/// on heterogeneous input where one stream-wide table pays for the
-/// far half of the file on every near-half symbol.
-const BLOCK_SYMBOLS: usize = 16_383;
 
 /// libdeflate's adaptive block-splitting constants.
 const SOFT_MAX_BLOCK_LENGTH: usize = 300_000;
@@ -262,19 +258,36 @@ const DYNAMIC_MIN_INPUT: usize = 32;
 /// input is under 32 bytes — so chunk boundaries never change the
 /// output.
 ///
-/// Blocks leave the encoder as soon as more than `BLOCK_SYMBOLS`
-/// tokens are queued; exactly one block stays buffered so the last one
-/// can carry `BFINAL=1` where the one-shot encoder puts it. Memory is
-/// bounded by the LZ77 window (see [`Lz77Tokenizer`]) plus two blocks
-/// of tokens.
+/// Blocks are split with the same libdeflate adaptive heuristic as
+/// [`plan_blocks`]. A token is only evaluated once at least
+/// `MIN_BLOCK_LENGTH` more input bytes are known to exist past it, so
+/// the `total_bytes - pos >= MIN_BLOCK_LENGTH` and soft-max-length
+/// gates see the same answer as the one-shot planner. Memory is
+/// bounded by the LZ77 window (see [`Lz77Tokenizer`]) plus the tokens
+/// of at most one soft-max block.
 pub struct DeflateStreamingEncoder {
     tokenizer: Lz77Tokenizer,
     writer: BitWriter,
+    /// Tokens of the current block, already observed by the planner.
     pending: Vec<Lz77Token>,
+    /// Tokens received but not yet evaluated: `(token, absolute end
+    /// byte offset)`.
+    unprocessed: VecDeque<(Lz77Token, usize)>,
     /// Holds the leading bytes until the input is long enough for the
     /// dynamic path to apply.
     small: Vec<u8>,
     decided: bool,
+    /// Total input bytes fed to the tokenizer so far.
+    total_in: usize,
+    /// Sum of the lengths of all tokens received so far (the absolute
+    /// end offset of the last token).
+    token_bytes_seen: usize,
+    /// Start offset and byte/sequence counts of the current block,
+    /// mirroring `plan_blocks`.
+    block_start_abs: usize,
+    block_bytes: usize,
+    sequences: usize,
+    stats: BlockSplitStats,
 }
 
 impl DeflateStreamingEncoder {
@@ -291,8 +304,15 @@ impl DeflateStreamingEncoder {
             tokenizer: Lz77Tokenizer::new(params_for_level(level)),
             writer: BitWriter::new(),
             pending: Vec::new(),
+            unprocessed: VecDeque::new(),
             small: Vec::new(),
             decided: false,
+            total_in: 0,
+            token_bytes_seen: 0,
+            block_start_abs: 0,
+            block_bytes: 0,
+            sequences: 0,
+            stats: BlockSplitStats::new(),
         }
     }
 
@@ -306,11 +326,13 @@ impl DeflateStreamingEncoder {
             self.decided = true;
             let head = std::mem::take(&mut self.small);
             let tokens = self.tokenizer.push(&head);
-            self.push_tokens(tokens);
+            self.absorb_tokens(tokens);
         } else {
             let tokens = self.tokenizer.push(input);
-            self.push_tokens(tokens);
+            self.absorb_tokens(tokens);
         }
+        self.total_in = self.tokenizer.total_in() as usize;
+        self.process_ready();
         self.writer.take_bytes()
     }
 
@@ -326,7 +348,38 @@ impl DeflateStreamingEncoder {
             return super::deflate::deflate_stored(&self.small);
         }
         let tokens = self.tokenizer.finish();
-        self.push_tokens(tokens);
+        self.absorb_tokens(tokens);
+        self.total_in = self.tokenizer.total_in() as usize;
+        self.process_ready();
+        // Remaining tokens all sit within MIN_BLOCK_LENGTH of the end,
+        // so evaluate them with the true final total exactly as
+        // `plan_blocks` would (including its skip of the split check
+        // on the final token).
+        let total = self.total_in;
+        let remaining = self.unprocessed.len();
+        for i in 0..remaining {
+            let (tok, pos) = self.unprocessed.pop_front().expect("counted tokens");
+            self.pending.push(tok);
+            self.observe_token(tok);
+            if i + 1 == remaining {
+                break;
+            }
+            let remaining_from_start = total - self.block_start_abs;
+            let soft_end = if remaining_from_start < SOFT_MAX_BLOCK_LENGTH + MIN_BLOCK_LENGTH {
+                total
+            } else {
+                self.block_start_abs + SOFT_MAX_BLOCK_LENGTH
+            };
+            let forced = pos >= soft_end || self.sequences >= MAX_BLOCK_SEQUENCES;
+            let adaptive = !forced
+                && self.stats.num_new_observations >= NUM_OBSERVATIONS_PER_BLOCK_CHECK
+                && self.block_bytes >= MIN_BLOCK_LENGTH
+                && total - pos >= MIN_BLOCK_LENGTH
+                && self.stats.do_end_block_check(self.block_bytes);
+            if forced || adaptive {
+                self.finish_block(pos);
+            }
+        }
         let last = std::mem::take(&mut self.pending);
         if !last.is_empty() {
             emit_dynamic_block(&mut self.writer, &last, true);
@@ -335,12 +388,66 @@ impl DeflateStreamingEncoder {
         Ok(self.writer.finish())
     }
 
-    fn push_tokens(&mut self, tokens: Vec<Lz77Token>) {
-        self.pending.extend_from_slice(&tokens);
-        while self.pending.len() > BLOCK_SYMBOLS {
-            emit_dynamic_block(&mut self.writer, &self.pending[..BLOCK_SYMBOLS], false);
-            self.pending.drain(..BLOCK_SYMBOLS);
+    fn absorb_tokens(&mut self, tokens: Vec<Lz77Token>) {
+        for tok in tokens {
+            self.token_bytes_seen += token_len(tok);
+            self.unprocessed.push_back((tok, self.token_bytes_seen));
         }
+    }
+
+    /// Evaluate every token that already has at least `MIN_BLOCK_LENGTH`
+    /// bytes of input after it. With that guarantee the one-shot
+    /// `plan_blocks` gates reduce to the checks below.
+    fn process_ready(&mut self) {
+        while let Some(&(_, end)) = self.unprocessed.front() {
+            if self.total_in < end + MIN_BLOCK_LENGTH {
+                break;
+            }
+            let (tok, pos) = self.unprocessed.pop_front().expect("front exists");
+            self.pending.push(tok);
+            self.observe_token(tok);
+            let forced = self.sequences >= MAX_BLOCK_SEQUENCES
+                || pos >= self.block_start_abs + SOFT_MAX_BLOCK_LENGTH;
+            let adaptive = !forced
+                && self.stats.num_new_observations >= NUM_OBSERVATIONS_PER_BLOCK_CHECK
+                && self.block_bytes >= MIN_BLOCK_LENGTH
+                && self.stats.do_end_block_check(self.block_bytes);
+            if forced || adaptive {
+                self.finish_block(pos);
+            }
+        }
+    }
+
+    fn observe_token(&mut self, tok: Lz77Token) {
+        match tok {
+            Lz77Token::Literal(byte) => {
+                self.stats.observe_literal(byte);
+                self.block_bytes += 1;
+            }
+            Lz77Token::Match { length, .. } => {
+                self.stats.observe_match(usize::from(length));
+                self.sequences += 1;
+                self.block_bytes += usize::from(length);
+            }
+        }
+    }
+
+    fn finish_block(&mut self, pos: usize) {
+        let block = std::mem::take(&mut self.pending);
+        if !block.is_empty() {
+            emit_dynamic_block(&mut self.writer, &block, false);
+        }
+        self.block_start_abs = pos;
+        self.block_bytes = 0;
+        self.sequences = 0;
+        self.stats = BlockSplitStats::new();
+    }
+}
+
+fn token_len(tok: Lz77Token) -> usize {
+    match tok {
+        Lz77Token::Literal(_) => 1,
+        Lz77Token::Match { length, .. } => usize::from(length),
     }
 }
 
