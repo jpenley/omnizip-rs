@@ -295,14 +295,9 @@ fn encode_lzma2_stream_inner(
         // tuning table already lands on).
         let mut mf =
             crate::codecs::Bt4MatchFinder::new(input, options.dict_size, nice_len, options.depth);
-        // Prime the preset-dictionary prefix into the tree: store-only
-        // inserts, exactly what liblzma's `mf->skip(mf, write_pos)`
-        // does after copying the prefix tail into the dictionary.
-        if seeded {
-            for p in 0..base {
-                mf.skip(p);
-            }
-        }
+        // `optimum_init` primes the preset-dictionary prefix into the
+        // tree (store-only `skip` over 0..base) — doing it here as well
+        // would walk the whole prefix twice.
         let mut st = OptimumState::new(
             nice_len,
             options.dict_size,

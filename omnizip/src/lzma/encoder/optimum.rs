@@ -1134,7 +1134,22 @@ impl Lzma1Encoder {
             self.encode_literal_byte(input[0], 0, 0, 0);
         } else {
             let start_u32 = u32::try_from(start).unwrap_or(u32::MAX);
-            mf_skip(st, input, bt, start_u32);
+            // Prime every prefix position exactly once, at stride 1:
+            // `skip_insert_stride` only thins positions skipped during
+            // parsing, while the preset dictionary itself is always
+            // fully indexed (the state the previous separate priming
+            // loop + strided mf_skip produced, minus the duplicate walk).
+            if st.read_pos == 0 {
+                bt.prime_prefix(start_u32 as usize);
+                st.read_pos += start_u32 as usize;
+            } else {
+                let limit_excl = if input.len() >= 4 { input.len() - 3 } else { 0 };
+                let end = (st.read_pos + start_u32 as usize).min(limit_excl);
+                for p in st.read_pos..end {
+                    bt.skip(p);
+                }
+                st.read_pos += start_u32 as usize;
+            }
             st.read_ahead = 0;
         }
     }

@@ -2309,6 +2309,75 @@ impl<'a> Bt4MatchFinder<'a> {
         self.skip_combined(pos + self.prefix_len());
     }
 
+    /// Store-only insert of data-relative positions `0..end` — the
+    /// preset-dictionary prefix priming pass. Equivalent to calling
+    /// [`skip`](Self::skip) for each position in order and leaves the
+    /// identical hash/tree state, but skips the terminal EMPTY writes
+    /// when the bucket is empty and the cyclic ring has no slot reuse
+    /// in the range (always true for a preset prefix, which is capped
+    /// at the dictionary/window size).
+    pub fn prime_prefix(&mut self, end: usize) {
+        let prefix = self.prefix_len();
+        let n = self.bytes().len();
+        let stop = (prefix + end).min(n.saturating_sub(3));
+        if prefix == 0 && stop <= self.cyclic_size as usize {
+            let Self {
+                data,
+                hash,
+                hash4_offset,
+                hash4_mask,
+                crc_table,
+                son,
+                cyclic_mask,
+                cyclic_size,
+                depth,
+                nice_len,
+                ..
+            } = self;
+            let d = data.bytes();
+            let crc_table = *crc_table;
+            let hash4_offset = *hash4_offset;
+            let hash4_mask = *hash4_mask;
+            let cyclic_mask = *cyclic_mask;
+            let cyclic_size = *cyclic_size;
+            let depth = *depth;
+            let nice_len = *nice_len;
+            for pos in 0..stop {
+                let w = u32::from_le_bytes(d[pos..pos + 4].try_into().expect("4"));
+                let temp = crc_table[(w & 0xFF) as usize] ^ ((w >> 8) & 0xFF);
+                let t3 = temp ^ (((w >> 16) & 0xFF) << 8);
+                let h2 = (temp & (HASH_2_SIZE as u32 - 1)) as usize;
+                let h3 = HASH_2_SIZE + (t3 & (HASH_3_SIZE as u32 - 1)) as usize;
+                let h4 = hash4_offset
+                    + ((t3 ^ (crc_table[((w >> 24) & 0xFF) as usize] << 5)) & hash4_mask) as usize;
+                let cur_match = hash[h4];
+                hash[h2] = pos as u32;
+                hash[h3] = pos as u32;
+                hash[h4] = pos as u32;
+                if cur_match == BT4_EMPTY {
+                    // Both child slots are fresh (no cyclic reuse in
+                    // this range) and already BT4_EMPTY.
+                    continue;
+                }
+                let len_limit = nice_len.min((n - pos) as u32);
+                bt4_skip_walk(
+                    d,
+                    son,
+                    cyclic_mask,
+                    cyclic_size,
+                    depth,
+                    pos,
+                    cur_match,
+                    len_limit,
+                );
+            }
+            return;
+        }
+        for p in 0..end.min(n) {
+            self.skip(p);
+        }
+    }
+
     fn skip_combined(&mut self, pos: usize) {
         if pos + 4 > self.bytes().len() {
             return;
@@ -2328,57 +2397,24 @@ impl<'a> Bt4MatchFinder<'a> {
     /// repetitive data skip most positions) compiles without the
     /// recording machinery.
     fn skip_walk(&mut self, pos: usize, cur_match_in: u32, len_limit: u32) {
-        let cyclic_mask = self.cyclic_mask;
-        let cyclic_size = self.cyclic_size;
-        let pos32 = pos as u32;
-        let cyclic_pos = pos32 & cyclic_mask;
-        let mut ptr0 = ((cyclic_pos << 1) + 1) as usize;
-        let mut ptr1 = (cyclic_pos << 1) as usize;
-        let mut len0 = 0u32;
-        let mut len1 = 0u32;
-        let mut cur_match = cur_match_in;
-        let mut depth_left = self.depth;
-        let empty = BT4_EMPTY;
-        let limit = len_limit as usize;
-        let data = self.data.bytes();
-        let cur = &data[pos..pos + limit];
-        let son: &mut [u32] = &mut self.son;
-
-        loop {
-            let delta = pos32.wrapping_sub(cur_match);
-            if depth_left == 0 || cur_match == empty || delta >= cyclic_size {
-                son[ptr0] = empty;
-                son[ptr1] = empty;
-                return;
-            }
-            depth_left -= 1;
-
-            let pair = (((cyclic_pos.wrapping_sub(delta)) & cyclic_mask) << 1) as usize;
-            let pb = pos - delta as usize;
-            let back = &data[pb..pb + limit];
-            let mut len = len0.min(len1) as usize;
-
-            if back[len] == cur[len] {
-                len = Self::match_len_windows(back, cur, (len + 1) as u32, len_limit) as usize;
-                if len == limit {
-                    son[ptr1] = son[pair];
-                    son[ptr0] = son[pair + 1];
-                    return;
-                }
-            }
-
-            // Branchless direction update (same as `tree_walk`): the
-            // lexicographic direction is ~50/50 on text.
-            let go_right = back[len] < cur[len];
-            let write_idx = if go_right { ptr1 } else { ptr0 };
-            son[write_idx] = cur_match;
-            let next_idx = pair + usize::from(go_right);
-            cur_match = son[next_idx];
-            ptr1 = if go_right { next_idx } else { ptr1 };
-            ptr0 = if go_right { ptr0 } else { next_idx };
-            len1 = if go_right { len as u32 } else { len1 };
-            len0 = if go_right { len0 } else { len as u32 };
-        }
+        let Self {
+            data,
+            son,
+            cyclic_mask,
+            cyclic_size,
+            depth,
+            ..
+        } = self;
+        bt4_skip_walk(
+            data.bytes(),
+            son,
+            *cyclic_mask,
+            *cyclic_size,
+            *depth,
+            pos,
+            cur_match_in,
+            len_limit,
+        );
     }
 
     /// Word-at-a-time match length over two pre-sliced windows of at
@@ -2552,6 +2588,130 @@ impl<'a> Bt4MatchFinder<'a> {
     }
 }
 
+/// `bt_skip_func` — BT4 store-only tree insert without match
+/// recording. Free function so the prefix-priming loop can split
+/// borrows of `Bt4MatchFinder`'s fields and inline the whole walk.
+#[inline(always)]
+fn bt4_skip_walk(
+    data: &[u8],
+    son: &mut [u32],
+    cyclic_mask: u32,
+    cyclic_size: u32,
+    depth: u32,
+    pos: usize,
+    cur_match_in: u32,
+    len_limit: u32,
+) {
+    let pos32 = pos as u32;
+    let cyclic_pos = pos32 & cyclic_mask;
+    let mut ptr0 = ((cyclic_pos << 1) + 1) as usize;
+    let mut ptr1 = (cyclic_pos << 1) as usize;
+    let mut len0 = 0u32;
+    let mut len1 = 0u32;
+    let mut cur_match = cur_match_in;
+    let mut depth_left = depth;
+    let empty = BT4_EMPTY;
+    let limit = len_limit as usize;
+    let cur = &data[pos..pos + limit];
+
+    loop {
+        let delta = pos32.wrapping_sub(cur_match);
+        if depth_left == 0 || cur_match == empty || delta >= cyclic_size {
+            son[ptr0] = empty;
+            son[ptr1] = empty;
+            return;
+        }
+        depth_left -= 1;
+
+        let pair = (((cyclic_pos.wrapping_sub(delta)) & cyclic_mask) << 1) as usize;
+        let pb = pos - delta as usize;
+        let back = &data[pb..pb + limit];
+        let mut len = len0.min(len1) as usize;
+
+        // Same 8-byte fast compare as `tree_walk`: resolves both the
+        // common-prefix extension and the branch direction in one
+        // load when the extension is short (skip has no ladder to
+        // record, but the tree shape it writes must match the
+        // byte-wise walk exactly).
+        let go_right = if len < limit {
+            if len + 8 <= limit {
+                let wa = u64::from_le_bytes(back[len..len + 8].try_into().expect("8"));
+                let wb = u64::from_le_bytes(cur[len..len + 8].try_into().expect("8"));
+                let x = wa ^ wb;
+                if x == 0 {
+                    len = bt4_match_len_windows(back, cur, (len + 8) as u32, len_limit) as usize;
+                    if len == limit {
+                        son[ptr1] = son[pair];
+                        son[ptr0] = son[pair + 1];
+                        return;
+                    }
+                    back[len] < cur[len]
+                } else {
+                    len += (x.trailing_zeros() as usize) >> 3;
+                    back[len] < cur[len]
+                }
+            } else if back[len] == cur[len] {
+                len = bt4_match_len_windows(back, cur, (len + 1) as u32, len_limit) as usize;
+                if len == limit {
+                    son[ptr1] = son[pair];
+                    son[ptr0] = son[pair + 1];
+                    return;
+                }
+                back[len] < cur[len]
+            } else {
+                back[len] < cur[len]
+            }
+        } else {
+            // Unreachable for walks that return on `len == limit`,
+            // kept parallel to `tree_walk` (left branch).
+            son[ptr0] = cur_match;
+            ptr0 = pair;
+            cur_match = son[ptr0];
+            len0 = len as u32;
+            continue;
+        };
+
+        // Branchless direction update (same as `tree_walk`): the
+        // lexicographic direction is ~50/50 on text.
+        let write_idx = if go_right { ptr1 } else { ptr0 };
+        son[write_idx] = cur_match;
+        let next_idx = pair + usize::from(go_right);
+        cur_match = son[next_idx];
+        ptr1 = if go_right { next_idx } else { ptr1 };
+        ptr0 = if go_right { ptr0 } else { next_idx };
+        len1 = if go_right { len as u32 } else { len1 };
+        len0 = if go_right { len0 } else { len as u32 };
+    }
+}
+
+#[inline(always)]
+fn bt4_match_len_windows(a: &[u8], b: &[u8], start: u32, limit: u32) -> u32 {
+    let mut len = start as usize;
+    let limit = limit as usize;
+    while len + 16 <= limit {
+        let wa = u128::from_le_bytes(a[len..len + 16].try_into().expect("16"));
+        let wb = u128::from_le_bytes(b[len..len + 16].try_into().expect("16"));
+        let x = wa ^ wb;
+        if x != 0 {
+            return (len + ((x.trailing_zeros() as usize) >> 3)) as u32;
+        }
+        len += 16;
+    }
+    while len + 8 <= limit {
+        let wa = u64::from_le_bytes(a[len..len + 8].try_into().expect("8"));
+        let wb = u64::from_le_bytes(b[len..len + 8].try_into().expect("8"));
+        let x = wa ^ wb;
+        if x != 0 {
+            return (len + ((x.trailing_zeros() as usize) >> 3)) as u32;
+        }
+        len += 8;
+    }
+    while len < limit && a[len] == b[len] {
+        len += 1;
+    }
+    len as u32
+}
+
 #[cfg(test)]
 mod bt4_tests {
     use super::Bt4MatchFinder;
@@ -2671,5 +2831,44 @@ mod bt4_tests {
         let big_prefix = vec![b'a'; 5000];
         let mf = Bt4MatchFinder::new_seeded(&big_prefix, b"aaaa", 4096, 64, 0);
         assert_eq!(mf.prefix_len(), 4096);
+    }
+
+    #[test]
+    fn prime_prefix_matches_sequential_skip_state() {
+        let mut data = Vec::new();
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..20_000u32 {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            if i % 7 == 0 {
+                data.extend_from_slice(b"the quick brown fox jumps ");
+            } else {
+                data.push(b'a' + ((s >> 33) % 26) as u8);
+            }
+        }
+        // Fast fresh-slot path (`end <= cyclic window`) and fallback path
+        // (`end > cyclic window`, cyclic reuse via `skip`).
+        for dict in [1u32 << 16, 4096] {
+            let end = 12_000.min(data.len() - 16);
+            let mut primed = Bt4MatchFinder::new(&data, dict, 64, 0);
+            let mut skipped = Bt4MatchFinder::new(&data, dict, 64, 0);
+            primed.prime_prefix(end);
+            for p in 0..end {
+                skipped.skip(p);
+            }
+            assert_eq!(primed.hash, skipped.hash, "hash mismatch dict {dict}");
+            assert_eq!(primed.son, skipped.son, "son mismatch dict {dict}");
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for pos in end..end + 2000 {
+                a.clear();
+                b.clear();
+                let la = primed.find(pos, &mut a);
+                let lb = skipped.find(pos, &mut b);
+                assert_eq!(la, lb, "length mismatch at {pos} dict {dict}");
+                assert_eq!(a, b, "ladder mismatch at {pos} dict {dict}");
+            }
+        }
     }
 }
