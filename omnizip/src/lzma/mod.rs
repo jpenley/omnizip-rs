@@ -67,8 +67,14 @@ pub use encoder::alone::{
     lzma_alone_compress_with_options, LzmaOptions, ResetMode, LC_LP_SUM_MAX, MAX_DICT_SIZE, MAX_LC,
     MAX_LP, MAX_PB, MIN_DICT_SIZE,
 };
-pub use encoder::lzma2::{encode_lzma2_stream_with_options, encode_lzma2_stream_with_prefix};
-pub use encoder::xz::{xz_compress_with_options, xz_compress_with_options_and_prefix};
+pub use encoder::lzma2::{
+    encode_lzma2_stream_with_options, encode_lzma2_stream_with_prefix,
+    encode_lzma2_stream_with_prefix_fast,
+};
+pub use encoder::xz::{
+    xz_compress_with_options, xz_compress_with_options_and_prefix,
+    xz_compress_with_options_and_prefix_fast,
+};
 pub use encoder::{lzip_compress, lzma_alone_compress, xz_compress, Lzma1Encoder, MatchFinder};
 pub use lzip::{decode_dict_size, encode_dict_size, lzip_decompress};
 pub use lzma2::{

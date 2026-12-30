@@ -6,7 +6,10 @@
 use crate::codecs::{Codec, CodecId, CompressionLevel, OmnizipError};
 
 use crate::lzma::encoder::alone::{LzmaOptions, ResetMode};
-use crate::lzma::encoder::xz::{xz_compress_with_options, xz_compress_with_options_and_prefix};
+use crate::lzma::encoder::xz::{
+    xz_compress_with_options, xz_compress_with_options_and_prefix,
+    xz_compress_with_options_and_prefix_fast,
+};
 use crate::lzma::xz_container::{xz_decompress, xz_decompress_with_prefix};
 use crate::lzma::LzmaError;
 
@@ -83,6 +86,29 @@ impl LzmaCodec {
     ) -> Result<Vec<u8>, OmnizipError> {
         let opts = Self::options_for_level(level);
         xz_compress_with_options_and_prefix(plaintext, &opts, prefix).map_err(map_encode_error)
+    }
+
+    /// Opt-in faster warm-start encode at `level` (see
+    /// [`Self::compress_with_prefix`] for the decoding contract).
+    ///
+    /// Uses the sparse prefix priming of
+    /// [`crate::lzma::xz_compress_with_options_and_prefix_fast`]: the
+    /// output is deterministic and decodes with the same prefix via
+    /// [`Self::decompress_with_prefix`], but can differ from
+    /// [`Self::compress_with_prefix`] and trades cross-prefix match
+    /// coverage for lower encode cost.
+    ///
+    /// # Errors
+    ///
+    /// Maps LZMA encode errors to [`OmnizipError::EncodeFailed`].
+    pub fn compress_with_prefix_fast(
+        &self,
+        plaintext: &[u8],
+        level: CompressionLevel,
+        prefix: &[u8],
+    ) -> Result<Vec<u8>, OmnizipError> {
+        let opts = Self::options_for_level(level);
+        xz_compress_with_options_and_prefix_fast(plaintext, &opts, prefix).map_err(map_encode_error)
     }
 
     /// Decode an XZ container produced by [`Self::compress_with_prefix`]

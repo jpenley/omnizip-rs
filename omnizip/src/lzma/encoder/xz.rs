@@ -50,7 +50,7 @@ pub fn xz_compress(input: &[u8]) -> Result<Vec<u8>, LzmaError> {
 /// Returns [`LzmaError::Corrupt`] on parameter validation failure or
 /// internal arithmetic overflow.
 pub fn xz_compress_with_options(input: &[u8], options: &LzmaOptions) -> Result<Vec<u8>, LzmaError> {
-    xz_compress_inner(input, options, None, &[])
+    xz_compress_inner(input, options, None, &[], false)
 }
 
 /// Compress `input` into an XZ container whose every block is
@@ -74,7 +74,28 @@ pub fn xz_compress_with_options_and_prefix(
     options: &LzmaOptions,
     prefix: &[u8],
 ) -> Result<Vec<u8>, LzmaError> {
-    xz_compress_inner(input, options, None, prefix)
+    xz_compress_inner(input, options, None, prefix, false)
+}
+
+/// Opt-in faster XZ warm-start encode (see
+/// [`xz_compress_with_options_and_prefix`] for the decoding contract).
+///
+/// Uses the cheaper prefix priming of
+/// [`super::lzma2::encode_lzma2_stream_with_prefix_fast`]: only every
+/// 8th prefix position is indexed and the historical strided
+/// re-insertion pass is skipped, trading some cross-prefix match
+/// coverage for lower encode cost. The output is deterministic and
+/// decodes with the same prefix through
+/// [`crate::lzma::xz_decompress_with_prefix`] / liblzma `preset_dict`;
+/// it can differ from [`xz_compress_with_options_and_prefix`].
+/// An empty `prefix` is identical to [`xz_compress_with_options`].
+#[must_use = "returns the compressed stream"]
+pub fn xz_compress_with_options_and_prefix_fast(
+    input: &[u8],
+    options: &LzmaOptions,
+    prefix: &[u8],
+) -> Result<Vec<u8>, LzmaError> {
+    xz_compress_inner(input, options, None, prefix, true)
 }
 
 /// Body of [`xz_compress_with_options`]. `workers` overrides the
@@ -86,6 +107,7 @@ fn xz_compress_inner(
     options: &LzmaOptions,
     workers: Option<usize>,
     prefix: &[u8],
+    fast_prefix: bool,
 ) -> Result<Vec<u8>, LzmaError> {
     options.validate()?;
     let mut out = Vec::new();
@@ -129,7 +151,7 @@ fn xz_compress_inner(
     // the payloads are produced. Encode them on scoped worker threads
     // when available — matching reference xz's default multithreaded
     // behavior — and sequentially on wasm/single-block inputs.
-    let payloads = encode_blocks(&blocks, options, workers, prefix)?;
+    let payloads = encode_blocks(&blocks, options, workers, prefix, fast_prefix)?;
 
     let mut records: Vec<(u64, u64)> = Vec::new();
     for (chunk, lzma2_payload) in blocks.iter().zip(payloads) {
@@ -190,12 +212,18 @@ fn encode_blocks(
     options: &LzmaOptions,
     workers: Option<usize>,
     prefix: &[u8],
+    fast_prefix: bool,
 ) -> Result<Vec<Vec<u8>>, LzmaError> {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = workers;
         let encode = |chunk: &&[u8]| {
-            crate::lzma::encoder::lzma2::encode_lzma2_stream_with_prefix(chunk, options, prefix)
+            crate::lzma::encoder::lzma2::encode_lzma2_stream_with_prefix_mode(
+                chunk,
+                options,
+                prefix,
+                fast_prefix,
+            )
         };
         blocks.iter().map(encode).collect()
     }
@@ -208,7 +236,7 @@ fn encode_blocks(
             })
             .min(MAX_BLOCK_WORKERS)
             .min(blocks.len());
-        encode_blocks_with_workers(blocks, options, workers, prefix)
+        encode_blocks_with_workers(blocks, options, workers, prefix, fast_prefix)
     }
 }
 
@@ -228,11 +256,17 @@ fn encode_blocks_with_workers(
     options: &LzmaOptions,
     workers: usize,
     prefix: &[u8],
+    fast_prefix: bool,
 ) -> Result<Vec<Vec<u8>>, LzmaError> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let encode = |chunk: &&[u8]| {
-        crate::lzma::encoder::lzma2::encode_lzma2_stream_with_prefix(chunk, options, prefix)
+        crate::lzma::encoder::lzma2::encode_lzma2_stream_with_prefix_mode(
+            chunk,
+            options,
+            prefix,
+            fast_prefix,
+        )
     };
 
     let workers = workers.min(blocks.len());
@@ -478,11 +512,11 @@ mod tests {
         // 200_000 B at 32 KiB blocks = 6 full blocks + a short tail, so
         // any mis-ordering of the reassembly would show.
         assert_eq!(input.len().div_ceil(opts.block_size as usize), 7);
-        let sequential = xz_compress_inner(&input, &opts, Some(1), &[]).expect("encode");
+        let sequential = xz_compress_inner(&input, &opts, Some(1), &[], false).expect("encode");
         assert_eq!(xz_decompress(&sequential).expect("decode"), input);
         for workers in [0, 2, 3, 4, 5, 8, 32] {
             assert_eq!(
-                xz_compress_inner(&input, &opts, Some(workers), &[]).expect("encode"),
+                xz_compress_inner(&input, &opts, Some(workers), &[], false).expect("encode"),
                 sequential,
                 "workers={workers} diverged from the sequential xz stream"
             );

@@ -12,6 +12,7 @@ throughput work with unchanged output bytes.
 | LZMA2 stream | `encode_lzma2_stream_with_prefix(input, options, prefix)` | `decode_lzma2_stream_with_prefix(input, dict_size, prefix)` |
 | XZ container | `xz_compress_with_options_and_prefix(input, options, prefix)` | `xz_decompress_with_prefix(input, prefix)` |
 | level API | `LzmaCodec::compress_with_prefix(input, level, prefix)` | `LzmaCodec::decompress_with_prefix(input, expected_len, prefix)` |
+| fast opt-in (all three layers) | `encode_lzma2_stream_with_prefix_fast`, `xz_compress_with_options_and_prefix_fast`, `LzmaCodec::compress_with_prefix_fast` | same decoders with the same prefix |
 
 `LzmaCodec::capabilities().has_static_dictionary` is now `true`.
 
@@ -50,6 +51,51 @@ prefix and its first chunk is reset-level-2, so blocks stay independent
 and parallel encoding remains byte-identical to sequential encoding. For
 filters (BCJ, delta) the prefix is the filter *input* history (post
 pre-filter), which is the pre-filter output between blocks.
+
+## Exact and fast prefix priming (#946)
+
+Prefix priming uses the store-only BT4 insert (`Bt4MatchFinder::prime_prefix`).
+The **exact** API keeps output byte-identical to the previous
+implementation:
+
+- With `skip_insert_stride == 1`, the old code primed the prefix once in
+  `encode_lzma2_stream_inner` and then replayed the identical stride-1
+  `mf_skip` pass inside `optimum_init`. Replaying every position in order
+  leaves the same hash/tree state, so the single `prime_prefix` pass
+  replaces both with identical output.
+- With `skip_insert_stride > 1` (the LimniFS `max-ratio` option set uses
+  `skip_insert_stride = 2`), the historical strided `mf_skip` pass did
+  change the tree, so the exact API still replays that stride pass after
+  `prime_prefix` (using the same store-only walk, now with the 8-byte
+  fast compare and empty-bucket skip).
+
+The **fast opt-in** entry points (`*_fast`) index only every 8th prefix
+position (`prime_prefix_strided`) and skip the historical strided replay.
+Prefix priming therefore costs about an eighth of the exact pass. Output
+is deterministic and decodes with the same prefix through the normal
+prefix decoders / liblzma `preset_dict`, but can differ from the exact
+API: matches anchored at unsampled prefix positions are not found (long
+cross-prefix matches are still found with at most 7 leading literals).
+Callers that need strict backward-compatible bytes use the exact API;
+callers trading a little cross-prefix ratio for CPU use the fast API.
+
+### Measurements (shared 10-core host, load 50–110)
+
+Prefix = first N bytes of enwik8, data = next N bytes. Instruction
+counts (`/usr/bin/time -l`) are the stable signal on the loaded host;
+user CPU tracks the same ordering.
+
+| config | cold | exact warm | fast warm |
+|---|---:|---:|---:|
+| 8 MiB, LimniFS max-ratio (`preset 5`: nice 64, lc 4, pb 0, greedy 64, stride 2, dict 64 MiB) | 18.90 B instr (5.63 s) | 28.60 B instr (1.51×), 15.29 s | 20.44 B instr (1.08×), 6.38 s |
+| 4 MiB, `max-ratio-ultra` (`preset 9`: nice 273, lc 4, pb 0, greedy 64, stride 1, dict 64 MiB) | 9.16 B instr (2.29 s) | 12.79 B instr (1.40×), 4.60 s | 9.94 B instr (1.08×), 2.54 s |
+
+Output sizes on the 8 MiB max-ratio pair: cold 2,313,340 B, exact warm
+2,197,104 B, fast warm 2,248,756 B (the fast mode keeps 55 % of the
+exact cross-prefix saving). On the 4 MiB ultra pair: cold 1,187,068 B,
+exact warm 1,121,436 B, fast warm 1,157,576 B. Exact output hashes are
+pinned in `tests/lzma_warm_start.rs` against the pre-#946 encoder for
+both stride 1 and stride 2.
 
 ## Determinism and bounds
 

@@ -84,6 +84,13 @@ impl Optimal {
 /// Parse + price-cache state carried across `optimum_next_symbol`
 /// calls (the `lzma_lzma1_encoder` fields that live outside the
 /// probability models themselves).
+/// Stride between prefix positions inserted by the opt-in fast
+/// warm-start mode (`fast_prefix`). One in eight prefix positions is
+/// indexed; long cross-prefix matches (length > stride) are still
+/// found with at most `stride - 1` leading literals, while prefix
+/// priming costs roughly an eighth of the exact pass.
+pub(crate) const FAST_PREFIX_STRIDE: usize = 8;
+
 pub struct OptimumState {
     read_pos: usize,
     read_ahead: u32,
@@ -1118,12 +1125,19 @@ impl Lzma1Encoder {
     /// normally and may reference the prefix (`coder->is_initialized =
     /// true` in the reference encoder). With `start == 0` the behavior
     /// is the plain cold start.
+    ///
+    /// `fast_prefix` selects the opt-in cheaper priming: only every
+    /// [`FAST_PREFIX_STRIDE`]-th prefix position is inserted (no legacy
+    /// strided replay). It is deterministic and round-trips with the
+    /// same prefix, but matches anchored at unsampled prefix positions
+    /// are not found, so the output can differ from the exact mode.
     pub(crate) fn optimum_init(
         &mut self,
         st: &mut OptimumState,
         input: &[u8],
         bt: &mut Bt4MatchFinder<'_>,
         start: usize,
+        fast_prefix: bool,
     ) {
         if input.is_empty() || start >= input.len() {
             return;
@@ -1132,26 +1146,61 @@ impl Lzma1Encoder {
             mf_skip(st, input, bt, 1);
             st.read_ahead = 0;
             self.encode_literal_byte(input[0], 0, 0, 0);
-        } else {
-            let start_u32 = u32::try_from(start).unwrap_or(u32::MAX);
-            // Prime every prefix position exactly once, at stride 1:
-            // `skip_insert_stride` only thins positions skipped during
-            // parsing, while the preset dictionary itself is always
-            // fully indexed (the state the previous separate priming
-            // loop + strided mf_skip produced, minus the duplicate walk).
+            return;
+        }
+        let start_u32 = u32::try_from(start).unwrap_or(u32::MAX);
+        let start = start_u32 as usize;
+        if fast_prefix {
             if st.read_pos == 0 {
-                bt.prime_prefix(start_u32 as usize);
-                st.read_pos += start_u32 as usize;
+                bt.prime_prefix_strided(start, FAST_PREFIX_STRIDE);
+                st.read_pos += start;
             } else {
+                let base_read = st.read_pos;
                 let limit_excl = if input.len() >= 4 { input.len() - 3 } else { 0 };
-                let end = (st.read_pos + start_u32 as usize).min(limit_excl);
-                for p in st.read_pos..end {
+                let end = (base_read + start).min(limit_excl);
+                let mut p = base_read;
+                while p < end {
                     bt.skip(p);
+                    p += FAST_PREFIX_STRIDE;
                 }
-                st.read_pos += start_u32 as usize;
+                st.read_pos += start;
             }
             st.read_ahead = 0;
+            return;
         }
+        if st.read_pos == 0 {
+            // One store-only pass builds the full prefix tree in the
+            // same state as the reference `mf->skip` loop. For
+            // `skip_insert_stride > 1` the historical output also
+            // re-inserted every stride-th prefix position after that
+            // pass (the old explicit priming loop followed by the
+            // strided `mf_skip(start)`); replay that second pass so
+            // the default API stays byte-identical for those options.
+            bt.prime_prefix(start);
+            if st.skip_stride > 1 {
+                let stride = st.skip_stride as usize;
+                let mut i = 0usize;
+                while i < start {
+                    if i + 4 <= input.len() && i % stride == 0 {
+                        bt.skip(i);
+                    }
+                    i += 1;
+                }
+            }
+            st.read_pos += start;
+        } else {
+            // Legacy mf_skip semantics for a non-zero starting position.
+            let stride = st.skip_stride.max(1) as usize;
+            let base_read = st.read_pos;
+            for i in 0..start {
+                let p = base_read + i;
+                if p + 4 <= input.len() && i % stride == 0 {
+                    bt.skip(p);
+                }
+            }
+            st.read_pos += start;
+        }
+        st.read_ahead = 0;
     }
 
     /// Port of `encode_symbol` — emit one parsed symbol at absolute

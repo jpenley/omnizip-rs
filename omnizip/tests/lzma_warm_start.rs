@@ -28,8 +28,11 @@
 use omnizip::codecs::{Codec, CompressionLevel};
 use omnizip::lzma::encoder::lzma2::{
     encode_lzma2_stream_with_options, encode_lzma2_stream_with_prefix,
+    encode_lzma2_stream_with_prefix_fast,
 };
-use omnizip::lzma::encoder::xz::xz_compress_with_options_and_prefix;
+use omnizip::lzma::encoder::xz::{
+    xz_compress_with_options_and_prefix, xz_compress_with_options_and_prefix_fast,
+};
 use omnizip::lzma::lzma2::{decode_lzma2_stream_with_dict, decode_lzma2_stream_with_prefix};
 use omnizip::lzma::{xz_compress_with_options, xz_decompress_with_prefix, LzmaCodec, LzmaOptions};
 
@@ -249,6 +252,132 @@ fn seeded_xz_round_trip_and_level_api() {
             .expect("cold decode");
         assert_eq!(cold_back, data);
     }
+}
+
+fn fnv1a(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[test]
+fn exact_prefix_mode_output_is_byte_identical_to_legacy() {
+    // Pinned against the pre-#946 implementation for both stride 1
+    // and stride 2: the exact API must not change output bytes.
+    let prefix = sample_text(40_000);
+    let mut data = prefix[20_000..40_000].to_vec();
+    data.extend_from_slice(b"\nDIVERGENT TAIL for the fast warm-start path.\n");
+    data.extend_from_slice(&sample_text(6_000));
+    for (stride, expected_len, expected_hash) in [
+        (1u32, 164usize, 0x3841_5ff1_425e_145fu64),
+        (2u32, 164usize, 0x7fbe_10d4_713a_71f9u64),
+    ] {
+        let opts = LzmaOptions {
+            use_optimal_parser: true,
+            nice_match: 64,
+            lc: 4,
+            pb: 0,
+            greedy_match_len: 64,
+            skip_insert_stride: stride,
+            max_chain_length: 32,
+            dict_size: 1 << 22,
+            ..LzmaOptions::default()
+        };
+        let out = xz_compress_with_options_and_prefix(&data, &opts, &prefix).expect("exact xz");
+        assert_eq!(out.len(), expected_len, "stride {stride}: size changed");
+        assert_eq!(
+            fnv1a(&out),
+            expected_hash,
+            "stride {stride}: warm output bytes changed"
+        );
+    }
+}
+
+#[test]
+fn fast_prefix_mode_round_trips_and_is_deterministic() {
+    // Opt-in fast warm-start: sparse prefix priming changes the bytes
+    // but must stay deterministic and decodable with the same prefix.
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let prefix: Vec<u8> = (0..40_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect();
+    // Repeat three prefix windows anchored at unsampled offsets: the
+    // exact mode finds them from position 0, the sparse fast mode can
+    // only enter them at a stride-aligned offset inside each window.
+    let mut data = prefix[13..613].to_vec();
+    data.extend_from_slice(&prefix[5_000..5_500]);
+    data.extend_from_slice(&prefix[20_000..20_300]);
+    let opts = LzmaOptions {
+        use_optimal_parser: true,
+        nice_match: 64,
+        lc: 4,
+        pb: 0,
+        greedy_match_len: 64,
+        skip_insert_stride: 2,
+        max_chain_length: 32,
+        dict_size: 1 << 22,
+        ..LzmaOptions::default()
+    };
+
+    // Raw LZMA2 fast path.
+    let raw = encode_lzma2_stream_with_prefix_fast(&data, &opts, &prefix).expect("raw fast");
+    let (back, consumed) =
+        decode_lzma2_stream_with_prefix(&raw, opts.dict_size, &prefix).expect("raw fast decode");
+    assert_eq!(back, data);
+    assert_eq!(consumed, raw.len());
+    assert_eq!(
+        raw,
+        encode_lzma2_stream_with_prefix_fast(&data, &opts, &prefix).expect("raw fast again")
+    );
+
+    // XZ fast path is deterministic, differs from the exact API on
+    // this stride-2 option set, and round-trips through the prefix
+    // decoder.
+    let exact = xz_compress_with_options_and_prefix(&data, &opts, &prefix).expect("xz exact");
+    let fast = xz_compress_with_options_and_prefix_fast(&data, &opts, &prefix).expect("xz fast");
+    assert_eq!(
+        fast,
+        xz_compress_with_options_and_prefix_fast(&data, &opts, &prefix).expect("xz fast again")
+    );
+    assert_ne!(fast, exact, "fast prefix mode should change the stream");
+    assert_eq!(
+        xz_decompress_with_prefix(&fast, &prefix).expect("xz fast decode"),
+        data
+    );
+
+    // Empty prefix is the cold path byte-for-byte.
+    let cold = xz_compress_with_options(&data, &opts).expect("cold");
+    assert_eq!(
+        xz_compress_with_options_and_prefix_fast(&data, &opts, &[]).expect("fast empty"),
+        cold
+    );
+
+    // Level API fast wrapper.
+    let codec = LzmaCodec::new();
+    let lv = CompressionLevel::new(9);
+    let stream = codec
+        .compress_with_prefix_fast(&data, lv, &prefix)
+        .expect("level fast");
+    assert_eq!(
+        codec
+            .decompress_with_prefix(&stream, data.len() as u32, &prefix)
+            .expect("level fast decode"),
+        data
+    );
+    assert_eq!(
+        stream,
+        codec
+            .compress_with_prefix_fast(&data, lv, &prefix)
+            .expect("level fast again")
+    );
 }
 
 #[test]
