@@ -2317,6 +2317,17 @@ impl<'a> Bt4MatchFinder<'a> {
     /// in the range (always true for a preset prefix, which is capped
     /// at the dictionary/window size).
     pub fn prime_prefix(&mut self, end: usize) {
+        self.prime_prefix_strided(end, 1);
+    }
+
+    /// Store-only insert of every `stride`-th data-relative prefix
+    /// position in `0..end` (`0, stride, 2*stride, ...`). `stride == 1`
+    /// is [`prime_prefix`](Self::prime_prefix); larger strides build a
+    /// sparser, cheaper prefix tree for opt-in fast warm-start modes
+    /// (the output can change because matches anchored at unsampled
+    /// prefix positions are not visible).
+    pub(crate) fn prime_prefix_strided(&mut self, end: usize, stride: usize) {
+        let stride = stride.max(1);
         let prefix = self.prefix_len();
         let n = self.bytes().len();
         let stop = (prefix + end).min(n.saturating_sub(3));
@@ -2342,7 +2353,8 @@ impl<'a> Bt4MatchFinder<'a> {
             let cyclic_size = *cyclic_size;
             let depth = *depth;
             let nice_len = *nice_len;
-            for pos in 0..stop {
+            let mut pos = 0usize;
+            while pos < stop {
                 let w = u32::from_le_bytes(d[pos..pos + 4].try_into().expect("4"));
                 let temp = crc_table[(w & 0xFF) as usize] ^ ((w >> 8) & 0xFF);
                 let t3 = temp ^ (((w >> 16) & 0xFF) << 8);
@@ -2354,27 +2366,28 @@ impl<'a> Bt4MatchFinder<'a> {
                 hash[h2] = pos as u32;
                 hash[h3] = pos as u32;
                 hash[h4] = pos as u32;
-                if cur_match == BT4_EMPTY {
-                    // Both child slots are fresh (no cyclic reuse in
-                    // this range) and already BT4_EMPTY.
-                    continue;
+                if cur_match != BT4_EMPTY {
+                    let len_limit = nice_len.min((n - pos) as u32);
+                    bt4_skip_walk(
+                        d,
+                        son,
+                        cyclic_mask,
+                        cyclic_size,
+                        depth,
+                        pos,
+                        cur_match,
+                        len_limit,
+                    );
                 }
-                let len_limit = nice_len.min((n - pos) as u32);
-                bt4_skip_walk(
-                    d,
-                    son,
-                    cyclic_mask,
-                    cyclic_size,
-                    depth,
-                    pos,
-                    cur_match,
-                    len_limit,
-                );
+                pos += stride;
             }
             return;
         }
-        for p in 0..end.min(n) {
+        let mut p = 0usize;
+        let end = end.min(n);
+        while p < end {
             self.skip(p);
+            p += stride;
         }
     }
 

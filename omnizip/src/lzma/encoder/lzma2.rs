@@ -204,7 +204,7 @@ pub fn encode_lzma2_stream_with_options(
     options: &LzmaOptions,
 ) -> Result<Vec<u8>, LzmaError> {
     options.validate()?;
-    encode_lzma2_stream_inner(input, options, 0)
+    encode_lzma2_stream_inner(input, options, 0, false)
 }
 
 /// Compress `input` as a raw LZMA2 stream warm-started from the preset
@@ -236,15 +236,47 @@ pub fn encode_lzma2_stream_with_prefix(
     options: &LzmaOptions,
     prefix: &[u8],
 ) -> Result<Vec<u8>, LzmaError> {
+    encode_lzma2_stream_with_prefix_mode(input, options, prefix, false)
+}
+
+/// Opt-in faster preset-dictionary LZMA2 encode (see
+/// [`encode_lzma2_stream_with_prefix`] for the decoding contract).
+///
+/// The optimal-parser prefix priming indexes only every 8th prefix
+/// position and skips the historical strided re-insertion pass that the
+/// exact API preserves for byte-compatibility. Output is deterministic
+/// and decodes with the same prefix through
+/// [`crate::lzma::lzma2::decode_lzma2_stream_with_prefix`] / liblzma
+/// `preset_dict`; it can differ from the exact API and may find fewer
+/// cross-prefix matches. An empty prefix is identical to
+/// [`encode_lzma2_stream_with_options`].
+///
+/// # Errors
+///
+/// Returns [`LzmaError::Corrupt`] on parameter validation failure.
+pub fn encode_lzma2_stream_with_prefix_fast(
+    input: &[u8],
+    options: &LzmaOptions,
+    prefix: &[u8],
+) -> Result<Vec<u8>, LzmaError> {
+    encode_lzma2_stream_with_prefix_mode(input, options, prefix, true)
+}
+
+pub(crate) fn encode_lzma2_stream_with_prefix_mode(
+    input: &[u8],
+    options: &LzmaOptions,
+    prefix: &[u8],
+    fast_prefix: bool,
+) -> Result<Vec<u8>, LzmaError> {
     options.validate()?;
     let keep = prefix.len().min(options.dict_size as usize);
     if keep == 0 || input.is_empty() {
-        return encode_lzma2_stream_inner(input, options, 0);
+        return encode_lzma2_stream_inner(input, options, 0, fast_prefix);
     }
     let mut combined = Vec::with_capacity(keep + input.len());
     combined.extend_from_slice(&prefix[prefix.len() - keep..]);
     combined.extend_from_slice(input);
-    encode_lzma2_stream_inner(&combined, options, keep)
+    encode_lzma2_stream_inner(&combined, options, keep, fast_prefix)
 }
 
 /// Shared encoder body. `input` is either the caller's data (`base ==
@@ -256,6 +288,7 @@ fn encode_lzma2_stream_inner(
     input: &[u8],
     options: &LzmaOptions,
     base: usize,
+    fast_prefix: bool,
 ) -> Result<Vec<u8>, LzmaError> {
     let seeded = base > 0;
     let lc = options.lc;
@@ -320,7 +353,7 @@ fn encode_lzma2_stream_inner(
         let budget = MAX_CHUNK_UNCOMPRESSED.saturating_sub(MATCH_LEN_MAX as usize + 1);
         let max_compressed = (u16::MAX as usize + 1).saturating_sub(32);
 
-        encoder.optimum_init(&mut st, input, &mut mf, base);
+        encoder.optimum_init(&mut st, input, &mut mf, base, fast_prefix);
         offset = if seeded { base } else { 1.min(input.len()) };
         // The init literal belongs to the first chunk even when it is
         // the entire input (single-byte streams).
