@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- History-only far matcher with improving-length ladder for large window by @[object]
+- Encode large-window distances beyond the 24-bit cap by @[object]
+- Add large-window encoding for WBITS 25..=30 by @[object]
+- Make codec timing clock-free and add wasm smoke test by @[object]
+- Preserve legacy stride>1 prefix output and add fast prefix mode by @[object]
+- Prime the preset-dictionary prefix once and speed up BT4 store-only inserts by @[object]
+- Mirror libdeflate adaptive block split in streaming encoder by @[object]
+
+### Other
+
 - Close remaining ratio parity gaps by @[object]
 
 ### Other
