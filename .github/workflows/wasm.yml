@@ -36,6 +36,16 @@ jobs:
           cargo build -p ${{ matrix.crate }} --target wasm32-unknown-unknown 2>&1 | tee wasm-build.log
           exit ${PIPESTATUS[0]}
 
+      - name: Install wasm-bindgen-test-runner
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.131
+
+      - name: Run WASM smoke tests under Node
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: cargo test -p ${{ matrix.crate }} --target wasm32-unknown-unknown --test wasm_smoke
+
       - name: Report WASM build failures
         if: failure()
         run: |

@@ -133,7 +133,7 @@ pub(crate) fn encode_huffman_chunk_body(
     // binary where our context-only clustering ceilings at 64.
     let use_block_switch = false;
     let phase_timer = env_flag!("BROTLI_PHASE_TIMER");
-    let pt0 = std::time::Instant::now();
+    let pt0 = crate::clock::Clock::now();
     let (commands, precomputed) = parse_input_with_offset(
         input,
         history,
@@ -241,7 +241,7 @@ pub(crate) fn encode_huffman_chunk_body(
         if phase_timer {
             eprintln!("PHASE parse={:.3}", pt0.elapsed().as_secs_f64());
         }
-        let pt1 = std::time::Instant::now();
+        let pt1 = crate::clock::Clock::now();
         emit_metablock_from_commands(
             bw,
             input,
@@ -808,7 +808,7 @@ pub(crate) fn emit_metablock_from_commands(
         let cmap_a = if skip_ab {
             Vec::new()
         } else if env_flag!("BROTLI_STATS") {
-            let t = std::time::Instant::now();
+            let t = crate::clock::Clock::now();
             let r = crate::brotli::encoder::context::cluster_contexts(&bc_hists, lit_trees_cap);
             eprintln!(
                 "STATS cluster_lit rows={} blocks_dbg={max_lit_blocks_dbg} nbltypes_l={} cap={max_lit_blocks} n_literals={} {:.2}s",
@@ -1402,7 +1402,7 @@ pub(crate) fn emit_metablock_from_commands(
             ntrees_d.min(4) as usize
         };
         let cmap_bc = if env_flag!("BROTLI_STATS") {
-            let t = std::time::Instant::now();
+            let t = crate::clock::Clock::now();
             let r = crate::brotli::encoder::context::cluster_contexts(&dist_bc_hists, shared_k);
             eprintln!(
                 "STATS cluster_dist rows={} {:.2}s",
